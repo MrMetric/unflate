@@ -12,7 +12,6 @@ const freqToLengths = encoding.freqToLengths;
 const dynBlockCost = encoding.bitCost;
 const MAX_CL_SEQ = encoding.MAX_CL_SEQ;
 const clHeaderBits = encoding.clHeaderBits;
-const hclenOf = encoding.hclenOf;
 const trim = encoding.trim;
 const boundary = @import("deflboundary.zig");
 
@@ -2195,14 +2194,11 @@ fn polishedOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 	};
 }
 
-/// h with its CL section re-encoded allowing a repeat to cross the ll↔dist
-/// boundary (buildClCrossing), or null if no strict gain. Pure header
-/// re-encode — tokens and ll/dist lengths untouched — so it never changes
-/// which candidate wins arbitration; accept strict gains only.
+/// Re-encode the CL section with repeats across the literal/distance boundary.
+/// Return a candidate only when its header is strictly cheaper.
 fn crossingOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 	if (h.is_fixed) return null;
-	const cur = try clHeaderBits(&h.cl_lengths, h.cl_entries) +
-		@as(i64, @intCast((deflasm.encodingHclen(h) - hclenOf(&h.cl_lengths)) * 3));
+	const cur = try encoding.headerBitCost(h);
 	const built = try p.encoder().header(alloc, h.ll_lengths, h.dist_lengths, .crossing);
 	if (built.header_bits >= cur) return null;
 	return .{
@@ -2213,6 +2209,87 @@ fn crossingOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 		.cl_lengths = built.cl_lengths,
 		.cl_entries = built.entries.items,
 	};
+}
+
+/// Search advertised literal/length counts; trailing zeros can shorten the
+/// shared CL encoding without changing payload codewords or distance policy.
+fn paddedHeaderOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
+	std.debug.assert(!h.is_fixed);
+	var lengths = [_]u8{0} ** (common.FIRST_LENGTH_SYMBOL + common.LEN_BASE.len);
+	const minimum = trim(h.ll_lengths, common.EOB + 1).len;
+	@memcpy(lengths[0..minimum], h.ll_lengths[0..minimum]);
+	if (minimum == lengths.len) return null;
+	var best_bits = try encoding.headerBitCost(h);
+	var best: ?Huff = null;
+	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+	defer scratch.deinit();
+	for (minimum..lengths.len + 1) |span| {
+		if (span == h.ll_lengths.len) continue;
+		_ = scratch.reset(SCRATCH_RESET);
+		const built = try p.encoder().header(scratch.allocator(), lengths[0..span], h.dist_lengths, .crossing);
+		if (built.header_bits >= best_bits) continue;
+		var candidate = h;
+		candidate.ll_lengths = try alloc.dupe(u8, lengths[0..span]);
+		candidate.cl_lengths = built.cl_lengths;
+		candidate.cl_entries = try alloc.dupe(ClEntry, built.entries.items);
+		candidate.encoding = null;
+		best = candidate;
+		best_bits = built.header_bits;
+	}
+	return best;
+}
+
+test "literal table zero-padding saves bits without changing payload codes" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	// Synthetic fast-mode fixed point: 270 advertised lengths cost 158 header
+	// bits; one extra zero permits a 157-bit header with the same payload.
+	const hex = "6d89c59104300cc0cc3126fd777b3cb7908741d23651dcb98999b8370413a896968c1261c7c25a6027d438e7a4014b1d1bb2138858308519b332a77a2a06040e479179406acd69453b96c73b5d37f20a866c20af8a38665b68eb34a11d22972e27cbd5318eb071e312996c192249011d81094026f63ec7b5dd1b3dd5d41306b21d2904636081f1cede06b29d9b847a44acbb6b2589112cf464e7405acbbd731dce22b335a44ebb6a360d1717aaacbd1fed1dfeca6f7df1dffe8efffa7beef4a0bfcd5f7d83777e83f773fb2edf5ffb4dbfeefe3ccaaa7a93f7ef793dd4e7f201";
+	var bytes: [hex.len / 2]u8 = undefined;
+	const source = try std.fmt.hexToBytes(&bytes, hex);
+	const original = (try deflasm.parseDeflate(a, source))[0];
+	const p: Polisher = .{};
+	try std.testing.expectEqual(270, original.body.huff.ll_lengths.len);
+	try std.testing.expect((try crossingOf(p, a, original.body.huff)) == null);
+	for ([_]usize{ 270, 286 }) |span| {
+		var h = original.body.huff;
+		h.ll_lengths = try a.alloc(u8, span);
+		@memset(h.ll_lengths, 0);
+		@memcpy(h.ll_lengths[0..270], original.body.huff.ll_lengths);
+		const cl = try p.encoder().header(a, h.ll_lengths, h.dist_lengths, .crossing);
+		h.cl_entries = cl.entries.items;
+		h.cl_lengths = cl.cl_lengths;
+		h.encoding = null;
+		const padded = try paddedHeaderOf(p, a, h);
+		try std.testing.expect(padded != null);
+		const winner = padded.?;
+		try std.testing.expectEqual(271, winner.ll_lengths.len);
+		try std.testing.expectEqual(@as(i64, 157), try clHeaderBits(&winner.cl_lengths, winner.cl_entries));
+		try std.testing.expect(sameCodebooks(h, winner));
+		try std.testing.expect(winner.tokens.ptr == h.tokens.ptr);
+		try std.testing.expect((try paddedHeaderOf(p, a, winner)) == null);
+		var out: std.ArrayList(u8) = .empty;
+		try deflasm.assembleDeflate(a, &out, &.{.{ .is_last = true, .body = .{ .huff = winner } }});
+		try std.testing.expect(inflateEql(source, out.items));
+		const parsed = (try deflasm.parseDeflate(a, out.items))[0].body.huff;
+		try std.testing.expectEqualSlices(u8, winner.ll_lengths, parsed.ll_lengths);
+		try std.testing.expectEqual(try dynBlockCost(original.body.huff) - 1, try dynBlockCost(parsed));
+	}
+	for ([_]bool{ false, true }) |reparse_on| {
+		const options: Options = .{ .reparse = reparse_on };
+		const out = try optimizeDeflateBytes(options, a, source);
+		try std.testing.expect(inflateEql(source, out));
+		try std.testing.expectEqualSlices(u8, out, try optimizeDeflateBytes(options, a, out));
+		if (!reparse_on) {
+			const blocks = try deflasm.parseDeflate(a, out);
+			try std.testing.expectEqual(1, blocks.len);
+			try std.testing.expect(try dynBlockCost(blocks[0].body.huff) < try dynBlockCost(original.body.huff));
+		} else {
+			// Default mode produced 220 bytes before the padding search.
+			try std.testing.expect(out.len <= 219);
+		}
+	}
 }
 
 const JointResult = struct { h: Huff, cost: i64 };
@@ -3097,10 +3174,7 @@ fn optimizeBlockCfg(p: Polisher, alloc: std.mem.Allocator, block: Block, pc: Pre
 		.stored => {},
 	}
 
-	// CL boundary-crossing polish of the final block (strict gain, pure header
-	// re-encode).
-	// Catches blocks whose runs RLE cheaper across the ll↔dist boundary but
-	// whose stream is a fixpoint (so the descent broke before a candidate).
+	// Rebuild the winner's header, then try zero-padding its literal table.
 	switch (result.block.body) {
 		.huff => |h| if (!h.is_fixed) {
 			if (try crossingOf(p, alloc, h)) |cb| {
@@ -3109,6 +3183,12 @@ fn optimizeBlockCfg(p: Polisher, alloc: std.mem.Allocator, block: Block, pc: Pre
 					result.block = .{ .is_last = block.is_last, .body = .{ .huff = cb } };
 					cur_best = cc;
 				}
+			}
+			if (try paddedHeaderOf(p, alloc, result.block.body.huff)) |cb| {
+				const cc = try dynBlockCost(cb);
+				std.debug.assert(cc < cur_best);
+				result.block = .{ .is_last = block.is_last, .body = .{ .huff = cb } };
+				cur_best = cc;
 			}
 		},
 		.stored => {},

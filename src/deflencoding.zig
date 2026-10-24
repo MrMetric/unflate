@@ -1045,12 +1045,17 @@ fn dynCostFromFreqs(
 	return bits + extra_bits;
 }
 
+/// Dynamic header cost, including any retained HCLEN padding.
+pub fn headerBitCost(h: Huff) !i64 {
+	std.debug.assert(!h.is_fixed);
+	const cl_enc = common.HuffEnc(19).build(&h.cl_lengths) orelse return error.Malformed;
+	return @as(i64, @intCast(17 + deflasm.encodingHclen(h) * 3)) + clEntriesBits(&cl_enc, h.cl_entries);
+}
+
 /// Cost of a built dynamic Huff block from its own stored lengths/entries/
 /// tokens.
 pub fn bitCost(h: Huff) !i64 {
-	var bits: i64 = @intCast(17 + deflasm.encodingHclen(h) * 3);
-	const cl_enc = common.HuffEnc(19).build(&h.cl_lengths) orelse return error.Malformed;
-	bits += clEntriesBits(&cl_enc, h.cl_entries);
+	var bits = try headerBitCost(h);
 
 	const ll_enc = common.HuffEnc(288).build(h.ll_lengths) orelse return error.Malformed;
 	const dist_enc = common.HuffEnc(32).build(h.dist_lengths) orelse return error.Malformed;
