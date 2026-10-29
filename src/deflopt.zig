@@ -10,6 +10,7 @@ const feedback = @import("deflfeedback.zig");
 const encoding = @import("deflencoding.zig");
 const freqToLengths = encoding.freqToLengths;
 const dynBlockCost = encoding.bitCost;
+const storedRegionCost = encoding.storedRegionCost;
 const MAX_CL_SEQ = encoding.MAX_CL_SEQ;
 const clHeaderBits = encoding.clHeaderBits;
 const trim = encoding.trim;
@@ -267,6 +268,8 @@ pub const ExploreRead = struct {
 	measure_agreement: bool = false,
 };
 pub const ExploreStats = struct {
+	frontier_steps: usize = 0, frontier_states: usize = 0,
+	frontier_limited: usize = 0, frontier_exhausted: usize = 0,
 	reads: [3]usize = .{ 0, 0, 0 },
 	hits: [3]usize = .{ 0, 0, 0 },
 	confirms: usize = 0,
@@ -452,11 +455,6 @@ fn fixAllLitsCost(raw_freq: []const u32) i64 {
 	return bits;
 }
 
-fn storedRegionCost(size: usize, offset: u3) i64 {
-	const padding: usize = (8 - ((@as(usize, offset) + 3) & 7)) & 7;
-	const extra_chunks = if (size == 0) 0 else (size - 1) / 65535;
-	return @intCast(35 + padding + 8 * size + 40 * extra_chunks);
-}
 
 fn storedCost(offset: u3, raw: []const u8) i64 {
 	// The block search retains physical blocks. Large raw regions are lowered
@@ -2534,6 +2532,18 @@ test "confirmation margin compares accepted i64 extremes without overflow" {
 	try std.testing.expect(!withinConfirmMargin(13, 16, -4));
 }
 
+/// Encoded continuations share the block's decoded program and match graph.
+/// Equality includes the whole encoding: equal costs do not imply equal futures.
+const Continuations = struct {
+	a: std.mem.Allocator,
+	states: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+	fn offer(self: *Continuations, bytes: []const u8) !void {
+		const entry = try self.states.getOrPut(self.a, bytes);
+		if (!entry.found_existing) entry.key_ptr.* = try self.a.dupe(u8, bytes);
+	}
+};
+
 const ReparseContext = struct {
 	polisher: Polisher,
 	read: ExploreRead,
@@ -2542,6 +2552,7 @@ const ReparseContext = struct {
 	states: *[2]std.heap.ArenaAllocator,
 	graph: ir.Graph,
 	projection: *ProjectionMemo,
+	continuations: ?*Continuations = null,
 
 	fn feedbackGrade(self: *const ReparseContext) ExploreRead.Grade {
 		return self.read.feedback_grade orelse self.read.grade;
@@ -2580,8 +2591,10 @@ const ReparseContext = struct {
 
 	fn polishEncodedGrade(self: *ReparseContext, a: std.mem.Allocator, encoded: []const u8, grade: ExploreRead.Grade) !Block {
 		const g = @intFromEnum(grade);
+		if (self.continuations) |pending| try pending.offer(encoded);
 		if (self.projection.caches[g].get(encoded)) |value| {
 			self.stats.hits[g] += 1;
+			if (self.continuations) |pending| try pending.offer(value);
 			return blockFromBytes(a, value);
 		}
 		self.stats.reads[g] += 1;
@@ -2608,8 +2621,107 @@ const ReparseContext = struct {
 		const output = try blockBytes(a, polished.block);
 		const result = try blockFromBytes(a, output);
 		if (try blockCost(self.polisher.offset, result) != polished.bits) @panic("reparse serialized cost mismatch");
+		if (self.continuations) |pending| try pending.offer(output);
 		try self.projection.remember(grade, encoded, output);
 		return result;
+	}
+
+	/// One pricing/parse/completion step. The walk and frontier share this operation.
+	fn step(self: *ReparseContext, ra: std.mem.Allocator, state: Block, record_bits: i64) !Block {
+		std.debug.assert(state.body == .huff);
+		const h = state.body.huff;
+		const prices = try reparse.prices(self.polisher.encoder(), ra, h, .{}, 0, @splat(false));
+		const parsed = reparse.parse(ra, self.graph, prices) catch |err| switch (err) {
+			error.NonFiniteCost => @panic("finite scale-zero reparse costs overflowed"),
+			error.OutOfMemory => return error.OutOfMemory,
+		};
+		const er = self.read;
+		const nvariants: usize = if (h.is_fixed) 1 else 2;
+		var chosen: Block = undefined;
+		var chosen_bits: i64 = std.math.maxInt(i64);
+		var chosen_bytes: []const u8 = &.{};
+		var costs: [2][3]i64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+		for (0..nvariants) |v| {
+			const variant = try self.polisher.encoder().complete(ra, parsed.tokens, state.is_last, .{
+				.trees = if (v == 0) .{ .fresh = .standard } else .{ .merge = .{ .previous = h } },
+				.header = if (v == 0) .full else .crossing,
+			});
+			const vbytes = try blockBytes(ra, variant);
+			const polished = try self.polishEncodedGrade(ra, vbytes, er.grade);
+			const cost = try blockCost(self.polisher.offset, polished);
+			costs[v][@intFromEnum(er.grade)] = cost;
+			if (er.grade == .full and er.measure_agreement) {
+				for ([_]ExploreRead.Grade{ .single, .assemble }) |g| {
+					costs[v][@intFromEnum(g)] = try blockCost(self.polisher.offset, try self.polishEncodedGrade(ra, vbytes, g));
+				}
+			}
+			if (cost < chosen_bits) {
+				chosen = polished;
+				chosen_bits = cost;
+				chosen_bytes = vbytes;
+			}
+		}
+		self.stats.rounds += 1;
+		if (er.grade == .full and er.measure_agreement and nvariants == 2) {
+			// Do the cheap grades rank the two variants as the full read does?
+			if (costs[0][0] == costs[1][0]) {
+				self.stats.full_ties += 1;
+			} else {
+				const full_pick: usize = if (costs[1][0] < costs[0][0]) 1 else 0;
+				for (1..3) |g| {
+					const pick: usize = if (costs[1][g] < costs[0][g]) 1 else 0;
+					if (pick == full_pick) self.stats.agree[g] += 1 else self.stats.disagree[g] += 1;
+				}
+			}
+		}
+		if (try self.confirmEncoded(ra, chosen_bytes, chosen_bits, record_bits, true)) |rich| {
+			chosen = rich;
+		}
+		return chosen;
+	}
+
+	fn explore(self: *ReparseContext, a: std.mem.Allocator, seed: Block, budget: ?usize, policy: feedback.Options) !Block {
+		const pending = self.continuations.?;
+		try pending.offer(try blockBytes(a, seed));
+		var session: FeedbackSession = .{ .a = a, .record_trials = false, .options = policy };
+		session.options.evaluations = std.math.maxInt(usize);
+		session.options.contexts = std.math.maxInt(usize);
+		if (budget == null) session.options.heap_entries = std.math.maxInt(usize);
+		var requests: feedback.Search = undefined;
+		try requests.init(seed, self.graph, self.polisher.encoder(), self.polisher.offset, &session);
+		defer requests.deinit();
+		var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+		defer scratch.deinit();
+		var cursor: usize = 0;
+		var steps: usize = 0;
+		var feedback_state: feedback.Search.Step = .progress;
+		var feedback_turn = false;
+		while (budget == null or steps < budget.?) {
+			_ = scratch.reset(SCRATCH_RESET);
+			const sa = scratch.allocator();
+			if (cursor < pending.states.count() and (!feedback_turn or feedback_state != .progress)) {
+				const bytes = pending.states.keys()[cursor];
+				cursor += 1;
+				const state = try blockFromBytes(sa, bytes);
+				self.graph.program.check(state);
+				try requests.offer(state);
+				if (state.body == .huff) {
+					const chosen = try self.step(sa, state, requests.best.bits);
+					try requests.offer(chosen);
+				}
+				if (feedback_state == .exhausted) feedback_state = .progress;
+				feedback_turn = true;
+			} else if (feedback_state == .progress) {
+				feedback_state = try requests.step(self);
+				feedback_turn = false;
+			} else break;
+			steps += 1;
+		}
+		self.stats.frontier_steps += steps;
+		self.stats.frontier_states += pending.states.count();
+		if (feedback_state == .limited or (budget != null and steps == budget.?)) self.stats.frontier_limited += 1
+		else self.stats.frontier_exhausted += 1;
+		return requests.bestBlock(a);
 	}
 
 	fn search(self: *ReparseContext, a: std.mem.Allocator, seed: Block) !Block {
@@ -2630,55 +2742,8 @@ const ReparseContext = struct {
 			const ra = round_arena.allocator();
 			const state = try blockFromBytes(ra, current);
 			if (state.body != .huff) break;
-			const h = state.body.huff;
-			const prices = try reparse.prices(self.polisher.encoder(), ra, h, .{}, 0, @splat(false));
-			const parsed = reparse.parse(ra, self.graph, prices) catch |err| switch (err) {
-				error.NonFiniteCost => @panic("finite scale-zero reparse costs overflowed"),
-				error.OutOfMemory => return error.OutOfMemory,
-			};
-			const er = self.read;
-			const nvariants: usize = if (h.is_fixed) 1 else 2;
-			var chosen: Block = undefined;
-			var chosen_bits: i64 = std.math.maxInt(i64);
-			var chosen_bytes: []const u8 = &.{};
-			var costs: [2][3]i64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } };
-			for (0..nvariants) |v| {
-				const variant = try self.polisher.encoder().complete(ra, parsed.tokens, seed.is_last, .{
-					.trees = if (v == 0) .{ .fresh = .standard } else .{ .merge = .{ .previous = h } },
-					.header = if (v == 0) .full else .crossing,
-				});
-				const vbytes = try blockBytes(ra, variant);
-				const polished = try self.polishEncodedGrade(ra, vbytes, er.grade);
-				const cost = try blockCost(self.polisher.offset, polished);
-				costs[v][@intFromEnum(er.grade)] = cost;
-				if (er.grade == .full and er.measure_agreement) {
-					for ([_]ExploreRead.Grade{ .single, .assemble }) |g| {
-						costs[v][@intFromEnum(g)] = try blockCost(self.polisher.offset, try self.polishEncodedGrade(ra, vbytes, g));
-					}
-				}
-				if (cost < chosen_bits) {
-					chosen = polished;
-					chosen_bits = cost;
-					chosen_bytes = vbytes;
-				}
-			}
-			self.stats.rounds += 1;
-			if (er.grade == .full and er.measure_agreement and nvariants == 2) {
-				// Do the cheap grades rank the two variants as the full read does?
-				if (costs[0][0] == costs[1][0]) {
-					self.stats.full_ties += 1;
-				} else {
-					const full_pick: usize = if (costs[1][0] < costs[0][0]) 1 else 0;
-					for (1..3) |g| {
-						const pick: usize = if (costs[1][g] < costs[0][g]) 1 else 0;
-						if (pick == full_pick) self.stats.agree[g] += 1 else self.stats.disagree[g] += 1;
-					}
-				}
-			}
-			if (try self.confirmEncoded(ra, chosen_bytes, chosen_bits, best_bits, true)) |rich| {
-				chosen = rich;
-				chosen_bits = try blockCost(self.polisher.offset, rich);
-			}
+			const chosen = try self.step(ra, state, best_bits);
+			const chosen_bits = try blockCost(self.polisher.offset, chosen);
 			const bytes = try blockBytes(ra, chosen);
 			// Equality, not a digest alone, decides whether the walk repeats.
 			const entry = try seen.getOrPut(sa, bytes);
@@ -2753,7 +2818,6 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 	const program = try ir.Program.decode(alloc, block, prior);
 	const want = options.min_dist_codes;
 	const p: Polisher = .{ .floor = want, .memo = options.memo, .offset = offset };
-	if (want == 0) return optimizeBlockAt(options, alloc, sub, states, block, program, offset);
 	var current = block;
 	var current_bits = try blockCost(p.offset, block);
 	while (true) {
@@ -2762,7 +2826,13 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 			unfloored_options.min_dist_codes = 0;
 			break :blk try optimizeBlockAt(unfloored_options, alloc, sub, states, current, program, offset);
 		};
-		if (satisfiesDistFloor(unfloored.block, current, want)) return unfloored;
+		if (satisfiesDistFloor(unfloored.block, current, want)) {
+			if (options.search_budget == 0 or unfloored.bits == current_bits) return unfloored;
+			std.debug.assert(unfloored.bits < current_bits);
+			current = unfloored.block;
+			current_bits = unfloored.bits;
+			continue;
+		}
 		var floored = try optimizeBlockAt(options, alloc, sub, states, current, program, offset);
 		const repaired = try repairDistFloor(p, alloc, unfloored.block);
 		const from_repair = try optimizeBlockAt(options, alloc, sub, states, repaired, program, offset);
@@ -2788,7 +2858,8 @@ fn optimizeBlockAt(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Ar
 	const p: Polisher = .{ .floor = options.min_dist_codes, .offset = offset,
 		.memo = if (memo) |*owned| owned else options.memo };
 	const baseline = try optimizeBlockFast(p, alloc, sub, states, block, program);
-	if (!options.reparse or baseline.block.body != .huff or baseline.raw.len < 3 or baseline.raw.len > REPARSE_MAX_RAW) return baseline;
+	const has_compressed_seed = baseline.block.body == .huff or (options.search_budget != 0 and block.body == .huff);
+	if (!options.reparse or !has_compressed_seed or baseline.raw.len < 3 or baseline.raw.len > REPARSE_MAX_RAW) return baseline;
 	var search_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer search_arena.deinit();
 	var production_feedback: FeedbackSession = .{ .a = search_arena.allocator(),
@@ -2797,12 +2868,18 @@ fn optimizeBlockAt(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Ar
 	const projection = &p.memo.?.projection;
 	try projection.bind(program.raw(), program.prior(), p);
 	var local_stats: ExploreStats = .{};
+	var continuations: Continuations = .{ .a = search_arena.allocator() };
 	var ctx: ReparseContext = .{
 		.sub = sub, .states = states, .polisher = p,
 		.read = options.explore_read, .stats = options.stats orelse &local_stats,
 		.graph = try reparse.candidatesForProgram(search_arena.allocator(), program),
 		.projection = projection,
+		.continuations = if (options.search_budget != 0) &continuations else null,
 	};
+	if (ctx.continuations) |pending| {
+		try pending.offer(try blockBytes(search_arena.allocator(), block));
+		try pending.offer(try blockBytes(search_arena.allocator(), baseline.block));
+	}
 	var current = baseline.block;
 	var cost = baseline.bits;
 	var winners = [_]std.heap.ArenaAllocator{
@@ -2817,7 +2894,7 @@ fn optimizeBlockAt(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Ar
 		var candidate_cost = try blockCost(p.offset, candidate);
 		if (candidate_cost > cost) @panic("reparse search grew its seed");
 		if (candidate_cost == cost) {
-			candidate = try feedback.run(winners[next].allocator(), candidate, ctx.graph, p.encoder(), &ctx, selected_feedback);
+			candidate = try feedback.run(winners[next].allocator(), candidate, ctx.graph, p.encoder(), p.offset, &ctx, selected_feedback);
 			candidate_cost = try blockCost(p.offset, candidate);
 			if (candidate_cost > cost) @panic("feedback search grew its incumbent");
 			if (candidate_cost == cost) break;
@@ -2825,6 +2902,10 @@ fn optimizeBlockAt(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Ar
 		current = candidate;
 		cost = candidate_cost;
 		next = 1 - next;
+	}
+	if (ctx.continuations != null) {
+		current = try ctx.explore(search_arena.allocator(), current, options.search_budget, selected_feedback.options);
+		cost = try blockCost(p.offset, current);
 	}
 	return .{ .block = try dupeBlock(alloc, current), .raw = baseline.raw, .bits = cost };
 }
@@ -3775,8 +3856,12 @@ test "native encoding metadata survives valid edits and falls back after incompa
 	try std.testing.expectEqualSlices(u8, changed, out.items);
 }
 
+pub const SLOW_SEARCH_BUDGET: usize = 64;
+
 /// Search policy and optional caller-owned work storage. Neither is global.
 pub const Options = struct {
+	/// Additional continuation steps per restart; null runs to exhaustion.
+	search_budget: ?usize = 0,
 	reparse: bool = true,
 	boundary_search: bool = false,
 	boundary_slack: u32 = (boundary.Options{}).slack,
@@ -3949,4 +4034,48 @@ test "projection memo preserves results when a caller changes the distance floor
 		const warm = try optimizeBlockAt(.{ .min_dist_codes = floor, .memo = &memo }, a, &sub, &states, block, program, 0);
 		try std.testing.expectEqualStrings(try blockBytes(a, cold.block), try blockBytes(a, warm.block));
 	}
+}
+
+
+test "continuations retain Huffman input when stored wins initial polishing" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var tokens: [512]Token = undefined;
+	for (&tokens, 0..) |*token, i| token.* = .{ .lit = @truncate(i) };
+	const block: Block = .{ .is_last = true, .body = .{ .huff = .{
+		.is_fixed = true, .tokens = &tokens, .ll_lengths = &.{}, .dist_lengths = &.{},
+		.cl_lengths = @splat(0), .cl_entries = &.{},
+	} } };
+	const input = try blockBytes(a, block);
+	const stored = try optimizeDeflateBytes(.{}, a, input);
+	const blocks = try deflasm.parseDeflate(a, stored);
+	try std.testing.expectEqual(1, blocks.len);
+	try std.testing.expect(blocks[0].body == .stored);
+
+	var stats: ExploreStats = .{};
+	const options: Options = .{ .search_budget = 1, .stats = &stats };
+	const out = try optimizeDeflateBytes(options, a, input);
+	try std.testing.expect(stats.frontier_steps > 0);
+	try std.testing.expect(out.len < stored.len);
+	try std.testing.expect(inflateEql(input, out));
+	try std.testing.expectEqualSlices(u8, out, try optimizeDeflateBytes(options, a, out));
+}
+
+test "continuations explore losing candidates and close their improvements" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	// Corpus witness: padding makes 2351 bits beat a 2354-bit intermediate
+	// whose continuation reaches 2345. A winner-only restart misses that path.
+	const hex = "9d932f8ec24014c6bf6e07040d822b902a1c09b609962b20918021249c008221582ec00d0807d89e0133860202816a50c5f05b45537629dddd2f1935f3be3f6fde930a00843ce3b3a8e63b0187c3817abdce7abd06207bff51a42e49e3f158fbfd5ec6983f890b60bbdd228976bbfd8810be55cc864d9204dff731c6b0dbed7ed87fa9b8582cf03c8fe974ca7c3e471283c1a058fd41d0ed769184245cd7a55aad72b95c00e2a2e2304912acb56c361b7cdf47128ee3d0eff789e338ff0b1fd947a311c61886c321e7f399d96c86e77948623299e4f700c05a8bebbaa9fd5aadc672b9248a227abd1ec7e3f13dc16ab54a8bb3a7d96c72bfdf739b980e52abd552a954fa411e4591e238ed5fae8310200c433a9d0ee572f9c9451004586b5f4670b224920249ba5eaf3a9d4ebadd6e4f8f1b8d862a958aa322bcd8c0df0dd27ff005";
+	var bytes: [hex.len / 2]u8 = undefined;
+	const input = try std.fmt.hexToBytes(&bytes, hex);
+	const options: Options = .{ .search_budget = 64 };
+	const out = try optimizeDeflateBytes(options, a, input);
+	try std.testing.expect(inflateEql(input, out));
+	const blocks = try deflasm.parseDeflate(a, out);
+	try std.testing.expectEqual(1, blocks.len);
+	try std.testing.expect(try blockCost(0, blocks[0]) <= 2345);
+	try std.testing.expectEqualSlices(u8, out, try optimizeDeflateBytes(options, a, out));
 }

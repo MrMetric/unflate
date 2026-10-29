@@ -1393,3 +1393,10 @@ test "completed encodings agree with assembly across construction choices" {
 		};
 	}
 }
+
+/// Cost of stored bytes at their emitted offset, including physical chunk headers.
+pub fn storedRegionCost(size: usize, offset: u3) i64 {
+	const padding: usize = (8 - ((@as(usize, offset) + 3) & 7)) & 7;
+	const extra_chunks = if (size == 0) 0 else (size - 1) / 65535;
+	return @intCast(35 + padding + 8 * size + 40 * extra_chunks);
+}

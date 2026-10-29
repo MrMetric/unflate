@@ -57,11 +57,11 @@ pub const Session = struct {
 };
 
 const Encoding = struct { bytes: []const u8, bits: i64 };
-fn encode(a: A, block: Block) !Encoding {
+fn encode(a: A, block: Block, offset: u3) !Encoding {
 	var out: std.ArrayList(u8) = .empty;
 	var w = common.BitWriter.init(&out, a);
 	try deflasm.assembleBlock(&w, block);
-	const bits: i64 = @intCast(w.totalBits());
+	const bits: i64 = if (block.body == .stored) encoding.storedRegionCost(block.body.stored.len, offset) else @intCast(w.totalBits());
 	if (block.is_last) try deflasm.finishDeflate(&w, block);
 	try w.alignByte();
 	return .{ .bytes = out.items, .bits = bits };
@@ -122,6 +122,7 @@ const Task = struct {
 const Controller = struct {
 	const Key = struct { anchor: usize, context: usize, mask: ir.SymbolMask };
 	builder: encoding.Builder,
+	offset: u3 = 0,
 	a: A, graph: *deferred.Graph, session: *Session,
 	contexts: std.ArrayList(Context) = .empty,
 	context_ids: std.StringHashMapUnmanaged(usize) = .empty,
@@ -239,7 +240,7 @@ fn produce(c: *Controller, sa: A, ca: A, id: usize, seq: *usize, is_last: bool) 
 			.order = if (task.mask == 0) .occurrence else .symbol } } else .{ .fresh = .standard },
 		.header = if (merge) .crossing else .full,
 	});
-	const request = try encode(sa, candidate);
+	const request = try encode(sa, candidate, c.offset);
 	seq.* += 1;
 	return .{ .task = id, .bytes = try ca.dupe(u8, request.bytes), .bits = request.bits, .rank = task.rank, .variant = task.variant, .seq = seq.* };
 }
@@ -254,162 +255,276 @@ fn advance(task: *Task, o: Options) void {
 	}
 }
 
-/// `backend.polishEncoded` is the production projection/check/cache service. Only
-/// completed encodings cross that boundary. The caller owns the incumbent
-/// restart policy and supplies the exploration budget.
-pub fn run(a: A, seed: Block, edges: reparse.Edges, builder: encoding.Builder, backend: anytype, session: *Session) !Block {
-	const raw = edges.program.raw();
-	const o = session.options;
-	if (o.evaluations == 0) return seed;
-	ensure(o.contexts >= 1);
-	if (raw.len > o.max_raw or seed.body != .huff or seed.body.huff.is_fixed) return seed;
-	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer arena.deinit();
-	const ca = arena.allocator();
-	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer scratch.deinit();
-	var chart_stats: deferred.Stats = .{ .max_heap_entries = o.heap_entries };
-	var graph: deferred.Graph = .{ .a = ca, .edges = edges, .stats = &chart_stats };
-	defer {
+/// A resumable feedback search. Working contexts and requests survive each
+/// step independently of the best completed encoding. Keep its address stable.
+pub const Search = struct {
+	pub const Step = enum { progress, exhausted, limited };
+	arena: std.heap.ArenaAllocator,
+	scratch: std.heap.ArenaAllocator,
+	chart_stats: deferred.Stats,
+	graph: deferred.Graph,
+	controller: Controller,
+	best: Encoding,
+	is_last: bool,
+	run_id: usize,
+	completed: std.StringHashMapUnmanaged(Encoding) = .empty,
+	cands: std.ArrayList(Cand) = .empty,
+	seq: usize = 0,
+	evaluations: usize = 0,
+	turns: usize = 0,
+	queued_tasks: usize = 0,
+	work_limit: bool = false,
+
+	pub fn init(self: *Search, seed: Block, edges: reparse.Edges, builder: encoding.Builder, offset: u3, session: *Session) !void {
+		self.* = .{ .arena = .init(std.heap.page_allocator), .scratch = .init(std.heap.page_allocator),
+			.chart_stats = .{ .max_heap_entries = session.options.heap_entries },
+			.graph = undefined, .controller = undefined, .best = undefined,
+			.is_last = seed.is_last, .run_id = session.stats.runs };
+		errdefer { self.scratch.deinit(); self.arena.deinit(); }
+		const a = self.arena.allocator();
+		self.graph = .{ .a = a, .edges = edges, .stats = &self.chart_stats };
+		self.controller = .{ .builder = builder, .offset = offset, .a = a, .graph = &self.graph, .session = session };
+		self.best = .{ .bytes = &.{}, .bits = std.math.maxInt(i64) };
+		try self.offer(seed);
+		self.controller.initial = self.controller.tasks.items.len;
+		if (self.controller.initial != 0) session.stats.runs += 1;
+	}
+
+	pub fn deinit(self: *Search) void {
 		inline for (.{ "queries", "shared_queries", "initialized_positions", "packed_answers", "heap_entries", "root_answers" }) |field| {
-			@field(session.stats, field) += @field(chart_stats, field);
+			@field(self.controller.session.stats, field) += @field(self.chart_stats, field);
+		}
+		self.scratch.deinit();
+		self.arena.deinit();
+	}
+
+	/// Admit an externally discovered context even when its encoding loses.
+	pub fn offer(self: *Search, block: Block) !void {
+		const c = &self.controller;
+		_ = self.scratch.reset(.retain_capacity);
+		const encoded = try encode(self.scratch.allocator(), block, c.offset);
+		if (encoded.bits < self.best.bits) self.best = .{ .bytes = try c.a.dupe(u8, encoded.bytes), .bits = encoded.bits };
+		if (block.body != .huff or block.body.huff.is_fixed) return;
+		if (c.graph.edges.program.raw().len > c.session.options.max_raw) return;
+		const before = c.contexts.items.len;
+		if (try c.context(encoded)) |id| {
+			if (c.contexts.items.len > before) try c.addGoals(id);
 		}
 	}
-	var c: Controller = .{ .builder = builder, .a = ca, .graph = &graph, .session = session };
-	var best = try encode(ca, seed);
-	const seed_id = (try c.context(best)).?;
-	try c.addGoals(seed_id);
-	c.initial = c.tasks.items.len;
-	if (c.initial == 0) return seed;
-	const run_id = session.stats.runs;
-	session.stats.runs += 1;
-	var completed: std.StringHashMapUnmanaged(Encoding) = .empty;
-	var evaluations: usize = 0;
-	var turns: usize = 0;
-	// Pending candidates under assembled-cost ordering: at most one per task,
-	// materialized and assembled but not read. The cheap assembled bit count
-	// is the salience score; the expensive read goes to the lowest.
-	var cands: std.ArrayList(Cand) = .empty;
-	var seq: usize = 0;
-	var work_limit = false;
-	const scored = o.order != .creation;
-	if (scored) {
-		for (0..c.tasks.items.len) |id| {
-			_ = scratch.reset(.retain_capacity);
-			const maybe = produce(&c, scratch.allocator(), ca, id, &seq, seed.is_last) catch |err| switch (err) {
-				error.WorkLimit => { session.stats.graph_stops += 1; work_limit = true; break; },
-				else => |e| return e,
-			};
-			if (maybe) |x| try cands.append(ca, x);
-		}
+
+	pub fn bestBlock(self: *const Search, a: A) !Block {
+		return decode(a, self.best.bytes);
 	}
-	while (!work_limit and evaluations < o.evaluations and turns < 8 * o.evaluations) : (turns += 1) {
-		_ = scratch.reset(.retain_capacity);
-		const sa = scratch.allocator();
-		var cd: Cand = undefined;
+
+	/// Execute one completion, retaining every other request for later calls.
+	pub fn step(self: *Search, backend: anytype) !Step {
+		const c = &self.controller;
+		const session = c.session;
+		const o = session.options;
+		const ca = self.arena.allocator();
+		const scored = o.order != .creation;
+		if (self.work_limit) return .limited;
 		if (scored) {
-			if (cands.items.len == 0) break;
-			var mi: usize = 0;
-			var picked = false;
-			if (o.order == .mixed and turns % 2 == 1) {
-				// Cursor turn: the task the creation policy would choose, if it
-				// has a pending candidate; otherwise fall through to the score.
-				const feedback_turn = o.mode == .feedback and turns % 3 == 2;
-				if (c.select(feedback_turn) orelse c.select(!feedback_turn)) |id| {
-					for (cands.items, 0..) |x, i| if (x.task == id) {
-						mi = i;
-						picked = true;
-						break;
-					};
-				}
-			}
-			if (!picked) {
-				for (cands.items, 0..) |x, i| {
-					const m = cands.items[mi];
-					if (x.bits < m.bits or (x.bits == m.bits and x.seq < m.seq)) mi = i;
-				}
-			}
-			cd = cands.swapRemove(mi);
-		} else {
-			// Initial requests keep two turns out of three; feedback has its own
-			// cursor, so admitting a new context does not erase old continuations.
-			const feedback_turn = o.mode == .feedback and turns % 3 == 2;
-			const id = c.select(feedback_turn) orelse c.select(!feedback_turn) orelse break;
-			const maybe = produce(&c, sa, ca, id, &seq, seed.is_last) catch |err| switch (err) {
-				error.WorkLimit => { session.stats.graph_stops += 1; break; },
-				else => |e| return e,
-			};
-			cd = maybe orelse continue;
-		}
-		const task = c.tasks.items[cd.task];
-		const answer = task.answer.?;
-		const ctx = c.contexts.items[task.context];
-		var output: Encoding = undefined;
-		const cached = completed.get(cd.bytes);
-		var native_cached = false;
-		if (cached) |hit| {
-			output = hit;
-			session.stats.duplicate_completions += 1;
-		} else {
-			native_cached = backend.cached(cd.bytes);
-			const polished = try backend.polishEncoded(sa, cd.bytes);
-			var result = try encode(sa, polished);
-			// A cheaper exploration read can confirm near-record completions
-			// at full grade before accepting them.
-			const Backend = @typeInfo(@TypeOf(backend)).pointer.child;
-			if (@hasDecl(Backend, "confirmEncoded")) {
-				if (try backend.confirmEncoded(sa, cd.bytes, result.bits, best.bits, false)) |rich| result = try encode(sa, rich);
-			}
-			output = .{ .bytes = try ca.dupe(u8, result.bytes), .bits = result.bits };
-			try completed.put(ca, cd.bytes, output);
-			// Bound logical new requests, independent of backend cache
-			// warmth/eviction. Otherwise the cache would change the search,
-			// rather than merely its runtime.
-			evaluations += 1;
-			session.stats.evaluations += 1;
-			if (native_cached) session.stats.native_cache_hits += 1
-			else session.stats.polish_calls += 1;
-		}
-		const improved = output.bits < best.bits;
-		if (improved) { best = output; session.stats.retained += 1; }
-		const tasks_before = c.tasks.items.len;
-		const output_context = try c.feedback(task, output);
-		if (o.cheap_contexts and cached == null) {
-			const Backend = @typeInfo(@TypeOf(backend)).pointer.child;
-			if (@hasDecl(Backend, "polishEncodedCheap")) {
-				const cheap = try encode(sa, try backend.polishEncodedCheap(sa, cd.bytes));
-				if (!std.mem.eql(u8, cheap.bytes, output.bytes)) {
-					_ = try c.feedback(task, .{ .bytes = try ca.dupe(u8, cheap.bytes), .bits = cheap.bits });
-					session.stats.cheap_contexts += 1;
-				}
-			}
-		}
-		if (session.record_trials) try session.trials.append(session.a, .{ .run = run_id, .request = cd.task,
-			.context = task.context, .anchor = task.anchor, .mask = task.mask,
-			.rank = cd.rank, .variant = cd.variant, .local_price = answer.cost,
-			.parent_bits = ctx.encoding.bits, .assembled_bits = cd.bits,
-			.polished_bits = output.bits, .cached = cached != null, .native_cached = native_cached,
-			.output_context = output_context, .improved = improved,
-			.production_parse = task.mask == 0 and cd.rank == 0 and o.production_first });
-		advance(task, o);
-		if (scored) {
-			// The consumed task's next candidate, then first candidates for the
-			// tasks this feedback created. Nothing in scratch is live here.
-			_ = scratch.reset(.retain_capacity);
-			var id = cd.task;
-			var k = tasks_before;
-			while (true) {
-				const maybe = produce(&c, scratch.allocator(), ca, id, &seq, seed.is_last) catch |err| switch (err) {
-					error.WorkLimit => { session.stats.graph_stops += 1; work_limit = true; break; },
+			for (self.queued_tasks..c.tasks.items.len) |id| {
+				_ = self.scratch.reset(.retain_capacity);
+				const maybe = produce(c, self.scratch.allocator(), ca, id, &self.seq, self.is_last) catch |err| switch (err) {
+					error.WorkLimit => { session.stats.graph_stops += 1; self.work_limit = true; return .limited; },
 					else => |e| return e,
 				};
-				if (maybe) |x| try cands.append(ca, x);
-				if (k >= c.tasks.items.len) break;
-				id = k;
-				k += 1;
+				if (maybe) |x| try self.cands.append(ca, x);
 			}
 		}
+		self.queued_tasks = c.tasks.items.len;
+		while (self.evaluations < o.evaluations and self.turns < 8 *| o.evaluations) {
+			const turn = self.turns;
+			self.turns += 1;
+			_ = self.scratch.reset(.retain_capacity);
+			const sa = self.scratch.allocator();
+			var cd: Cand = undefined;
+			if (scored) {
+				if (self.cands.items.len == 0) return .exhausted;
+				var mi: usize = 0;
+				var picked = false;
+				if (o.order == .mixed and turn % 2 == 1) {
+					// Cursor turn: the task the creation policy would choose, if it
+					// has a pending candidate; otherwise fall through to the score.
+					const feedback_turn = o.mode == .feedback and turn % 3 == 2;
+					if (c.select(feedback_turn) orelse c.select(!feedback_turn)) |id| {
+						for (self.cands.items, 0..) |x, i| if (x.task == id) {
+							mi = i;
+							picked = true;
+							break;
+						};
+					}
+				}
+				if (!picked) {
+					for (self.cands.items, 0..) |x, i| {
+						const m = self.cands.items[mi];
+						if (x.bits < m.bits or (x.bits == m.bits and x.seq < m.seq)) mi = i;
+					}
+				}
+				cd = self.cands.swapRemove(mi);
+			} else {
+				// Initial requests keep two turns out of three; feedback has its own
+				// cursor, so admitting a new context does not erase old continuations.
+				const feedback_turn = o.mode == .feedback and turn % 3 == 2;
+				const id = c.select(feedback_turn) orelse c.select(!feedback_turn) orelse return .exhausted;
+				const maybe = produce(c, sa, ca, id, &self.seq, self.is_last) catch |err| switch (err) {
+					error.WorkLimit => { session.stats.graph_stops += 1; self.work_limit = true; return .limited; },
+					else => |e| return e,
+				};
+				cd = maybe orelse continue;
+			}
+			const task = c.tasks.items[cd.task];
+			const answer = task.answer.?;
+			const ctx = c.contexts.items[task.context];
+			var output: Encoding = undefined;
+			const cached = self.completed.get(cd.bytes);
+			var native_cached = false;
+			if (cached) |hit| {
+				output = hit;
+				session.stats.duplicate_completions += 1;
+			} else {
+				native_cached = backend.cached(cd.bytes);
+				const polished = try backend.polishEncoded(sa, cd.bytes);
+				var result = try encode(sa, polished, c.offset);
+				// A cheaper exploration read can confirm near-record completions
+				// at full grade before accepting them.
+				const Backend = @typeInfo(@TypeOf(backend)).pointer.child;
+				if (@hasDecl(Backend, "confirmEncoded")) {
+					if (try backend.confirmEncoded(sa, cd.bytes, result.bits, self.best.bits, false)) |rich| result = try encode(sa, rich, c.offset);
+				}
+				output = .{ .bytes = try ca.dupe(u8, result.bytes), .bits = result.bits };
+				try self.completed.put(ca, cd.bytes, output);
+				// Bound logical new requests, independent of backend cache
+				// warmth/eviction. Otherwise the cache would change the search,
+				// rather than merely its runtime.
+				self.evaluations += 1;
+				session.stats.evaluations += 1;
+				if (native_cached) session.stats.native_cache_hits += 1
+				else session.stats.polish_calls += 1;
+			}
+			const improved = output.bits < self.best.bits;
+			if (improved) { self.best = output; session.stats.retained += 1; }
+			const tasks_before = c.tasks.items.len;
+			const output_context = try c.feedback(task, output);
+			if (o.cheap_contexts and cached == null) {
+				const Backend = @typeInfo(@TypeOf(backend)).pointer.child;
+				if (@hasDecl(Backend, "polishEncodedCheap")) {
+					const cheap = try encode(sa, try backend.polishEncodedCheap(sa, cd.bytes), c.offset);
+					if (!std.mem.eql(u8, cheap.bytes, output.bytes)) {
+						_ = try c.feedback(task, .{ .bytes = try ca.dupe(u8, cheap.bytes), .bits = cheap.bits });
+						session.stats.cheap_contexts += 1;
+					}
+				}
+			}
+			if (session.record_trials) try session.trials.append(session.a, .{ .run = self.run_id, .request = cd.task,
+				.context = task.context, .anchor = task.anchor, .mask = task.mask,
+				.rank = cd.rank, .variant = cd.variant, .local_price = answer.cost,
+				.parent_bits = ctx.encoding.bits, .assembled_bits = cd.bits,
+				.polished_bits = output.bits, .cached = cached != null, .native_cached = native_cached,
+				.output_context = output_context, .improved = improved,
+				.production_parse = task.mask == 0 and cd.rank == 0 and o.production_first });
+			advance(task, o);
+			if (scored) {
+				// The consumed task's next candidate, then first candidates for the
+				// tasks this feedback created. Nothing in scratch is live here.
+				_ = self.scratch.reset(.retain_capacity);
+				var id = cd.task;
+				var k = tasks_before;
+				while (true) {
+					const maybe = produce(c, self.scratch.allocator(), ca, id, &self.seq, self.is_last) catch |err| switch (err) {
+						error.WorkLimit => { session.stats.graph_stops += 1; self.work_limit = true; break; },
+						else => |e| return e,
+					};
+					if (maybe) |x| try self.cands.append(ca, x);
+					if (k >= c.tasks.items.len) break;
+					id = k;
+					k += 1;
+				}
+			}
+			self.queued_tasks = c.tasks.items.len;
+			return .progress;
+		}
+		return .limited;
 	}
-	if (evaluations == o.evaluations or turns == 8 * o.evaluations) session.stats.budget_stops += 1;
-	return decode(a, best.bytes);
+};
+
+/// Bounded driver over the same resumable search used by broader policies.
+pub fn run(a: A, seed: Block, edges: reparse.Edges, builder: encoding.Builder, offset: u3, backend: anytype, session: *Session) !Block {
+	const o = session.options;
+	if (o.evaluations == 0 or edges.program.raw().len > o.max_raw or seed.body != .huff or seed.body.huff.is_fixed) return seed;
+	ensure(o.contexts >= 1);
+	var search: Search = undefined;
+	try search.init(seed, edges, builder, offset, session);
+	defer search.deinit();
+	while (try search.step(backend) == .progress) {}
+	if (search.evaluations == o.evaluations or search.turns == 8 *| o.evaluations) session.stats.budget_stops += 1;
+	return search.bestBlock(a);
+}
+
+
+test "feedback can pause and resume without losing or replaying requests" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const tokens = [_]deflasm.Token{ .{ .lit = 97 }, .{ .lit = 98 },
+		.{ .match = .{ .length = 3, .distance = 2 } }, .{ .lit = 99 },
+		.{ .match = .{ .length = 3, .distance = 3 } } };
+	const builder: encoding.Builder = .{};
+	const seed = try builder.complete(a, &tokens, true, .{});
+	const program = try ir.Program.decode(a, seed, &.{});
+	const edges = try reparse.candidatesForProgram(a, program);
+	var backend: struct {
+		pub fn cached(_: *@This(), _: []const u8) bool { return false; }
+		pub fn polishEncoded(_: *@This(), alloc: A, bytes: []const u8) !Block {
+			return decode(alloc, bytes);
+		}
+	} = .{};
+	var session: Session = .{ .a = a, .options = .{ .evaluations = 1 } };
+	var search: Search = undefined;
+	try search.init(seed, edges, builder, 0, &session);
+	defer search.deinit();
+	try std.testing.expectEqual(Search.Step.progress, try search.step(&backend));
+	try std.testing.expectEqual(Search.Step.limited, try search.step(&backend));
+	try std.testing.expectEqual(1, session.trials.items.len);
+	session.options.evaluations = 4;
+	while (try search.step(&backend) == .progress) {}
+	try std.testing.expectEqual(4, search.evaluations);
+	var fresh: Session = .{ .a = a, .options = .{ .evaluations = 4 } };
+	const uninterrupted = try run(a, seed, edges, builder, 0, &backend, &fresh);
+	try std.testing.expectEqualDeep(fresh.trials.items, session.trials.items);
+	const expected = try encode(a, uninterrupted, 0);
+	try std.testing.expectEqualSlices(u8, expected.bytes, search.best.bytes);
+	try std.testing.expectEqual(1, fresh.stats.budget_stops);
+	try std.testing.expectEqual(0, fresh.stats.graph_stops);
+
+	var heap_limited: Session = .{ .a = a, .options = .{ .heap_entries = 0 } };
+	_ = try run(a, seed, edges, builder, 0, &backend, &heap_limited);
+	try std.testing.expectEqual(1, heap_limited.stats.graph_stops);
+	try std.testing.expectEqual(0, heap_limited.stats.budget_stops);
+}
+
+test "feedback incumbent uses the emitted stored-block alignment" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var tokens: [32]deflasm.Token = @splat(.{ .lit = 200 });
+	tokens[0] = .{ .lit = 97 };
+	const seed: Block = .{ .is_last = true, .body = .{ .huff = .{
+		.is_fixed = true, .tokens = &tokens, .ll_lengths = &.{}, .dist_lengths = &.{},
+		.cl_lengths = @splat(0), .cl_entries = &.{},
+	} } };
+	const program = try ir.Program.decode(a, seed, &.{});
+	var session: Session = .{ .a = a };
+	var search: Search = undefined;
+	try search.init(seed, try reparse.candidatesForProgram(a, program), .{}, 6, &session);
+	defer search.deinit();
+	try search.offer(.{ .is_last = true, .body = .{ .stored = program.raw() } });
+	var out: std.ArrayList(u8) = .empty;
+	var w = common.BitWriter.init(&out, a);
+	try w.writeBits(0, 6);
+	try deflasm.assembleBlock(&w, try search.bestBlock(a));
+	// Fixed costs 297 bits; stored costs 296 at offset zero but 298 here.
+	try std.testing.expectEqual(297, w.totalBits() - 6);
 }
