@@ -123,7 +123,7 @@ const Controller = struct {
 	const Key = struct { anchor: usize, context: usize, mask: ir.SymbolMask };
 	builder: encoding.Builder,
 	offset: u3 = 0,
-	a: A, graph: *deferred.Graph, session: *Session,
+	a: A, graph: *deferred.Graph, session: *Session, options: *const Options,
 	contexts: std.ArrayList(Context) = .empty,
 	context_ids: std.StringHashMapUnmanaged(usize) = .empty,
 	tasks: std.ArrayList(*Task) = .empty,
@@ -132,7 +132,7 @@ const Controller = struct {
 
 	fn context(c: *Controller, encoded: Encoding) !?usize {
 		if (c.context_ids.get(encoded.bytes)) |id| return id;
-		if (c.contexts.items.len >= c.session.options.contexts) {
+		if (c.contexts.items.len >= c.options.contexts) {
 			c.session.stats.context_limit += 1;
 			return null;
 		}
@@ -159,11 +159,11 @@ const Controller = struct {
 		c.session.stats.requests += 1;
 	}
 	fn addGoals(c: *Controller, id: usize) !void {
-		for (try goals(c.a, c.contexts.items[id].block.body.huff, c.session.options.symbols)) |mask| try c.add(id, id, mask);
-		if (c.session.options.whole_block) try c.add(0, id, 0);
+		for (try goals(c.a, c.contexts.items[id].block.body.huff, c.options.symbols)) |mask| try c.add(id, id, mask);
+		if (c.options.whole_block) try c.add(0, id, 0);
 	}
 	fn feedback(c: *Controller, task: *const Task, encoded: Encoding) !?usize {
-		if (c.session.options.mode != .feedback) return null;
+		if (c.options.mode != .feedback) return null;
 		const before = c.contexts.items.len;
 		const id = try c.context(encoded) orelse return null;
 		const before_tasks = c.tasks.items.len;
@@ -174,8 +174,8 @@ const Controller = struct {
 		// changes too. Its full encoding, not its histogram, identifies it.
 		if (c.contexts.items.len > before) {
 			if (encoded.bits > c.contexts.items[task.context].encoding.bits) c.session.stats.worse_contexts += 1;
-			if (c.session.options.context_goals) try c.addGoals(id)
-			else if (c.session.options.whole_block) try c.add(0, id, 0);
+			if (c.options.context_goals) try c.addGoals(id)
+			else if (c.options.whole_block) try c.add(0, id, 0);
 		}
 		c.session.stats.feedback_requests += c.tasks.items.len - before_tasks;
 		return id;
@@ -195,7 +195,7 @@ const Controller = struct {
 	fn next(c: *Controller, task: *Task) !bool {
 		if (task.answer != null) return true;
 		const h = c.contexts.items[task.anchor].block.body.huff;
-		if (task.mask == 0 and task.rank == 0 and c.session.options.production_first) {
+		if (task.mask == 0 and task.rank == 0 and c.options.production_first) {
 			// Keep the production loop's first answer as a continuation;
 			// asking for another answer enters the complete packed stream.
 			// No alternative is removed to preserve this scheduling choice.
@@ -259,6 +259,7 @@ fn advance(task: *Task, o: Options) void {
 /// step independently of the best completed encoding. Keep its address stable.
 pub const Search = struct {
 	pub const Step = enum { progress, exhausted, limited };
+	options: Options,
 	arena: std.heap.ArenaAllocator,
 	scratch: std.heap.ArenaAllocator,
 	chart_stats: deferred.Stats,
@@ -276,14 +277,14 @@ pub const Search = struct {
 	work_limit: bool = false,
 
 	pub fn init(self: *Search, seed: Block, edges: reparse.Edges, builder: encoding.Builder, offset: u3, session: *Session) !void {
-		self.* = .{ .arena = .init(std.heap.page_allocator), .scratch = .init(std.heap.page_allocator),
+		self.* = .{ .options = session.options, .arena = .init(std.heap.page_allocator), .scratch = .init(std.heap.page_allocator),
 			.chart_stats = .{ .max_heap_entries = session.options.heap_entries },
 			.graph = undefined, .controller = undefined, .best = undefined,
 			.is_last = seed.is_last, .run_id = session.stats.runs };
 		errdefer { self.scratch.deinit(); self.arena.deinit(); }
 		const a = self.arena.allocator();
 		self.graph = .{ .a = a, .edges = edges, .stats = &self.chart_stats };
-		self.controller = .{ .builder = builder, .offset = offset, .a = a, .graph = &self.graph, .session = session };
+		self.controller = .{ .builder = builder, .offset = offset, .a = a, .graph = &self.graph, .session = session, .options = &self.options };
 		self.best = .{ .bytes = &.{}, .bits = std.math.maxInt(i64) };
 		try self.offer(seed);
 		self.controller.initial = self.controller.tasks.items.len;
@@ -305,7 +306,7 @@ pub const Search = struct {
 		const encoded = try encode(self.scratch.allocator(), block, c.offset);
 		if (encoded.bits < self.best.bits) self.best = .{ .bytes = try c.a.dupe(u8, encoded.bytes), .bits = encoded.bits };
 		if (block.body != .huff or block.body.huff.is_fixed) return;
-		if (c.graph.edges.program.raw().len > c.session.options.max_raw) return;
+		if (c.graph.edges.program.raw().len > c.options.max_raw) return;
 		const before = c.contexts.items.len;
 		if (try c.context(encoded)) |id| {
 			if (c.contexts.items.len > before) try c.addGoals(id);
@@ -320,7 +321,7 @@ pub const Search = struct {
 	pub fn step(self: *Search, backend: anytype) !Step {
 		const c = &self.controller;
 		const session = c.session;
-		const o = session.options;
+		const o = self.options;
 		const ca = self.arena.allocator();
 		const scored = o.order != .creation;
 		if (self.work_limit) return .limited;
@@ -450,8 +451,8 @@ pub const Search = struct {
 	}
 };
 
-/// Bounded driver over the same resumable search used by broader policies.
-pub fn run(a: A, seed: Block, edges: reparse.Edges, builder: encoding.Builder, offset: u3, backend: anytype, session: *Session) !Block {
+/// Uninterrupted bounded invocation used by the pause/resume contract test.
+fn run(a: A, seed: Block, edges: reparse.Edges, builder: encoding.Builder, offset: u3, backend: anytype, session: *Session) !Block {
 	const o = session.options;
 	if (o.evaluations == 0 or edges.program.raw().len > o.max_raw or seed.body != .huff or seed.body.huff.is_fixed) return seed;
 	ensure(o.contexts >= 1);
@@ -489,6 +490,7 @@ test "feedback can pause and resume without losing or replaying requests" {
 	try std.testing.expectEqual(Search.Step.limited, try search.step(&backend));
 	try std.testing.expectEqual(1, session.trials.items.len);
 	session.options.evaluations = 4;
+	search.options.evaluations = 4;
 	while (try search.step(&backend) == .progress) {}
 	try std.testing.expectEqual(4, search.evaluations);
 	var fresh: Session = .{ .a = a, .options = .{ .evaluations = 4 } };

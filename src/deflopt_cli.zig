@@ -521,7 +521,7 @@ const HELP =
 	\\  --discard-unsafe-chunks  omit unknown unsafe PNG chunks when needed (default: off)
 	\\  --report-format   report automatically detected type on stderr
 	\\  --fast            skip LZ77 reparsing; retain tree/token re-encoding
-	\\  --slow            add boundary search and 64 continuation steps per restart
+	\\  --slow            add boundary search and 64 extra steps per starting point
 	\\                    combines with --fast for boundary search without reparsing
 	\\  --boundary-search / --no-boundary-search  enable / disable
 	\\  --god             boundary search and reparse/feedback continuations until exhaustion
