@@ -1255,40 +1255,53 @@ pub fn runCosts(value: u8, prices: *const [19]i64) *const [MAX_CL_SEQ + 1]u16 {
 	else &nonzero_run_tables[@intCast(prices[value])][@intCast(prices[16])].costs;
 }
 
-/// Direct-mapped memo slots that exist only once used. A table sized for a
-/// long search would otherwise charge every slot to each small block: the
-/// optimizer's memo is created per block, and preallocated slots made its
-/// capacity a fixed ~31 MB of touched memory whatever the block needed.
+/// Direct-mapped memo slots that exist only once used, in two lazy levels. A
+/// table sized for a long search would otherwise charge every slot to each
+/// small block: the optimizer's memo is created per block, and preallocated
+/// slots made its capacity a fixed ~31 MB of touched memory whatever the block
+/// needed. Even a flat table of slot pointers was 136 KB to clear per block,
+/// a third of the run time on archives of tiny entries.
 pub fn LazySlots(comptime Slot: type) type {
 	return struct {
 		const Self = @This();
+		const Chunk = [128]?*Slot;
 		arena: std.heap.ArenaAllocator,
-		table: []?*Slot,
+		capacity: usize,
+		chunks: []?*Chunk = &.{},
 
-		pub fn init(a: A, capacity: usize) !Self {
-			const table = try a.alloc(?*Slot, capacity);
-			@memset(table, null);
-			return .{ .arena = .init(a), .table = table };
+		pub fn init(a: A, capacity: usize) Self {
+			return .{ .arena = .init(a), .capacity = capacity };
 		}
 		pub fn deinit(self: *Self) void {
-			const a = self.arena.child_allocator;
 			self.arena.deinit();
-			a.free(self.table);
 			self.* = undefined;
 		}
 		/// The slot `hash` maps to, default-initialized on first use. Null
 		/// when it cannot be allocated: a memo may always decline to remember.
 		pub fn at(self: *Self, hash: u64) ?*Slot {
-			const entry = &self.table[hash % self.table.len];
+			const a = self.arena.allocator();
+			const index = hash % self.capacity;
+			if (self.chunks.len == 0) {
+				const chunks = a.alloc(?*Chunk, (self.capacity + @typeInfo(Chunk).array.len - 1) / @typeInfo(Chunk).array.len) catch return null;
+				@memset(chunks, null);
+				self.chunks = chunks;
+			}
+			const chunk = self.chunks[index / @typeInfo(Chunk).array.len] orelse fresh: {
+				const fresh = a.create(Chunk) catch return null;
+				@memset(fresh, null);
+				self.chunks[index / @typeInfo(Chunk).array.len] = fresh;
+				break :fresh fresh;
+			};
+			const entry = &chunk[index % @typeInfo(Chunk).array.len];
 			if (entry.* == null) {
-				const slot = self.arena.allocator().create(Slot) catch return null;
+				const slot = a.create(Slot) catch return null;
 				slot.* = .{};
 				entry.* = slot;
 			}
 			return entry.*;
 		}
 		pub fn storageBytes(self: *const Self) usize {
-			return self.table.len * @sizeOf(?*Slot) + self.arena.queryCapacity();
+			return self.arena.queryCapacity();
 		}
 	};
 }
@@ -1312,7 +1325,7 @@ pub const Memo = struct {
 	evictions: u64 = 0,
 	pub fn init(a: A, capacity: usize) !Memo {
 		if (capacity == 0) return error.InvalidCapacity;
-		return .{ .slots = try .init(a, capacity) };
+		return .{ .slots = .init(a, capacity) };
 	}
 	pub fn deinit(self: *Memo) void {
 		self.slots.deinit();

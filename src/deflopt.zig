@@ -358,12 +358,10 @@ pub const OptimizerMemo = struct {
 		if (capacity == 0) return error.InvalidCapacity;
 		var headers = try encoding.Memo.init(allocator, capacity);
 		errdefer headers.deinit();
-		var polish_slots: encoding.LazySlots(PolishSlot) = try .init(allocator, capacity);
-		errdefer polish_slots.deinit();
 		const stream_slots = try allocator.alloc(StreamSlot, @min(capacity, 16));
-		errdefer allocator.free(stream_slots);
-		const sweep_slots: encoding.LazySlots(SweepSlot) = try .init(allocator, @min(capacity, 1024));
 		for (stream_slots) |*entry| entry.* = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+		const polish_slots: encoding.LazySlots(PolishSlot) = .init(allocator, capacity);
+		const sweep_slots: encoding.LazySlots(SweepSlot) = .init(allocator, @min(capacity, 1024));
 		return .{ .allocator = allocator, .encoding = headers, .polish_slots = polish_slots, .stream_slots = stream_slots, .sweep_slots = sweep_slots,
 			.projection = [_]ProjectionMemo{.{ .inputs = std.heap.ArenaAllocator.init(allocator), .arena = std.heap.ArenaAllocator.init(allocator) }} ** 3 };
 	}
@@ -1319,9 +1317,9 @@ const PolishPassResult = struct { dp: i64, improved: bool };
 test "optimizer memo charges slots only once they are used" {
 	var memo = try OptimizerMemo.init(std.testing.allocator, 8192);
 	defer memo.deinit();
-	// Three tables of pointers; the slots themselves are about 31 MB.
+	// Nothing but the stream slots' headers; the slots themselves are about 31 MB.
 	const empty = memo.storageBytes();
-	try std.testing.expect(empty < 256 * 1024);
+	try std.testing.expect(empty < 4096);
 	const input = [_]u8{ 2, 2, 2, 2, 0 };
 	var freqs = [_]u32{ 9, 0, 2, 1, 0 };
 	var prices = [_]i64{3} ** 19;

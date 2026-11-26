@@ -140,7 +140,7 @@ const Tasks = struct {
 		tasks.len += 1;
 		tasks.at(tasks.len - 1).* = task;
 	}
-	pub fn at(tasks: *const Tasks, id: usize) *Task {
+	fn at(tasks: *const Tasks, id: usize) *Task {
 		std.debug.assert(id < tasks.len);
 		return &tasks.chunks.items[id >> shift][id & ((1 << shift) - 1)];
 	}
@@ -673,7 +673,6 @@ test "feedback searches sharing scratch and a decode cache match isolated runs" 
 	}
 	for (&searches, &shared, &isolated, expected) |*search, *session, *alone, bytes| {
 		try std.testing.expectEqualSlices(u8, bytes, search.best.bytes);
-		// `run` numbers a session's searches; everything else must agree.
 		try std.testing.expectEqualDeep(alone.trials.items, session.trials.items);
 		search.deinit();
 	}
