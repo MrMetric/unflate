@@ -97,6 +97,10 @@ pub const Query = struct {
 			q.stats.limited = true;
 			return error.WorkLimit;
 		}
+		// `initialize` sized the heap for every alternative, and an answer
+		// leaves before its successor arrives; growth here would mean the
+		// arena keeps an outgrown buffer per position.
+		std.debug.assert(item.heap.count() < item.heap.capacity());
 		try item.heap.push(q.a, choice);
 		q.stats.heap_entries += 1;
 	}

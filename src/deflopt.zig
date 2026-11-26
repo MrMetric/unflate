@@ -3008,6 +3008,8 @@ const BlockSearch = struct {
 		if (grade != .assemble) {
 			const known = self.projection(id, floor, grade).*;
 			if (known != unknown) {
+				// A read can only have produced the input or a recorded candidate.
+				std.debug.assert(known == 0 or known < self.states.count());
 				self.stats.hits[g] += 1;
 				return self.offer(known);
 			}

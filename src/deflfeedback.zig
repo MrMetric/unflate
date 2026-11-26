@@ -182,6 +182,8 @@ pub const Decoded = struct {
 		victim.owner = null;
 		_ = victim.arena.reset(.retain_capacity);
 		victim.block = try decode(victim.arena.allocator(), owner.contexts.items[id].encoding.bytes);
+		// `Controller.context` admits nothing else.
+		ensure(victim.block.body == .huff and !victim.block.body.huff.is_fixed);
 		victim.owner = owner;
 		victim.id = id;
 		victim.used = d.clock;
