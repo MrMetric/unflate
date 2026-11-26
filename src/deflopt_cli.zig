@@ -477,9 +477,9 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 }
 
 fn printExploreStats(source: []const u8, s: deflopt.ExploreStats) void {
-	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} input={s}\n", .{
+	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} input={s}\n", .{
 		s.reads[0], s.reads[1], s.reads[2], s.hits[0], s.hits[1], s.hits[2], s.confirms, s.confirm_gains, s.rounds, s.full_ties,
-		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, source,
+		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, source,
 	});
 }
 
@@ -525,8 +525,11 @@ const HELP =
 	\\                    combines with --fast for boundary search without reparsing
 	\\  --boundary-search / --no-boundary-search  enable / disable
 	\\  --god             boundary search and reparse/feedback continuations until exhaustion
+	\\                    memory grows with the work done; bound it with --search-memory
 	\\  --search-budget N extra continuation steps (default: 0; --slow: 64)
 	\\                    0 disables extra exploration; later options override earlier ones
+	\\  --search-memory M stop a block's extra exploration once its search state exceeds
+	\\                    M MiB (default: unlimited); applies per worker thread
 	\\  --boundary-slack N  bytes a block's codebooks may reach beyond it (default: 16384)
 	\\  --min-dist-codes N  distance codewords every rebuilt tree must carry:
 	\\                    2 (default) complete trees, readable by every decoder
@@ -594,6 +597,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		} else if (option(&args, "--search-budget", "")) |value| {
 			options.stream.search_budget = std.fmt.parseInt(usize, value, 10) catch
 				usageExit("error: --search-budget expects a non-negative integer, got {s}", .{value});
+		} else if (option(&args, "--search-memory", "")) |value| {
+			options.stream.search_memory = (std.fmt.parseInt(usize, value, 10) catch
+				usageExit("error: --search-memory expects a non-negative integer (MiB), got {s}", .{value})) *| (1 << 20);
 		} else if (args.flag("--boundary-search")) {
 			options.stream.boundary_search = true;
 		} else if (args.flag("--no-boundary-search")) {

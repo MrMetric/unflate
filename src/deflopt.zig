@@ -270,6 +270,8 @@ pub const ExploreRead = struct {
 pub const ExploreStats = struct {
 	frontier_steps: usize = 0, frontier_states: usize = 0,
 	frontier_limited: usize = 0, frontier_exhausted: usize = 0,
+	/// Largest `BlockSearch.retained` of any one block: a maximum, not a sum.
+	peak_search_bytes: usize = 0,
 	reads: [3]usize = .{ 0, 0, 0 },
 	hits: [3]usize = .{ 0, 0, 0 },
 	confirms: usize = 0,
@@ -340,9 +342,9 @@ pub const OptimizerMemo = struct {
 	};
 	allocator: std.mem.Allocator,
 	encoding: encoding.Memo,
-	polish_slots: []PolishSlot,
+	polish_slots: encoding.LazySlots(PolishSlot),
 	stream_slots: []StreamSlot,
-	sweep_slots: []SweepSlot,
+	sweep_slots: encoding.LazySlots(SweepSlot),
 	projection: [3]ProjectionMemo,
 	polish_hits: u64 = 0,
 	polish_misses: u64 = 0,
@@ -356,53 +358,51 @@ pub const OptimizerMemo = struct {
 		if (capacity == 0) return error.InvalidCapacity;
 		var headers = try encoding.Memo.init(allocator, capacity);
 		errdefer headers.deinit();
-		const polish_slots = try allocator.alloc(PolishSlot, capacity);
-		errdefer allocator.free(polish_slots);
+		var polish_slots: encoding.LazySlots(PolishSlot) = try .init(allocator, capacity);
+		errdefer polish_slots.deinit();
 		const stream_slots = try allocator.alloc(StreamSlot, @min(capacity, 16));
 		errdefer allocator.free(stream_slots);
-		const sweep_slots = try allocator.alloc(SweepSlot, @min(capacity, 1024));
-		for (sweep_slots) |*entry| entry.valid = false;
+		const sweep_slots: encoding.LazySlots(SweepSlot) = try .init(allocator, @min(capacity, 1024));
 		for (stream_slots) |*entry| entry.* = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
-		for (polish_slots) |*entry| entry.valid = false;
 		return .{ .allocator = allocator, .encoding = headers, .polish_slots = polish_slots, .stream_slots = stream_slots, .sweep_slots = sweep_slots,
 			.projection = [_]ProjectionMemo{.{ .inputs = std.heap.ArenaAllocator.init(allocator), .arena = std.heap.ArenaAllocator.init(allocator) }} ** 3 };
 	}
 
 	pub fn deinit(self: *OptimizerMemo) void {
 		self.encoding.deinit();
-		self.allocator.free(self.polish_slots);
+		self.polish_slots.deinit();
 		for (self.stream_slots) |*entry| entry.arena.deinit();
 		self.allocator.free(self.stream_slots);
-		self.allocator.free(self.sweep_slots);
+		self.sweep_slots.deinit();
 		for (&self.projection) |*projection| projection.deinit();
 		self.* = undefined;
 	}
 
 	pub fn storageBytes(self: *const OptimizerMemo) usize {
-		var bytes = self.encoding.storageBytes() + self.polish_slots.len * @sizeOf(PolishSlot) + self.stream_slots.len * @sizeOf(StreamSlot) + self.sweep_slots.len * @sizeOf(SweepSlot);
+		var bytes = self.encoding.storageBytes() + self.polish_slots.storageBytes() + self.stream_slots.len * @sizeOf(StreamSlot) + self.sweep_slots.storageBytes();
 		for (self.stream_slots) |entry| bytes += entry.arena.queryCapacity();
 		for (&self.projection) |*projection| bytes += projection.inputs.queryCapacity() + projection.arena.queryCapacity();
 		return bytes;
 	}
 
-	fn sweepSlot(self: *OptimizerMemo, kind: SweepKind, seq: []const u8, freqs: []const u32, prices: *const [19]i64, grant_cap: usize, min_codes: usize) *SweepSlot {
+	fn sweepSlot(self: *OptimizerMemo, kind: SweepKind, seq: []const u8, freqs: []const u32, prices: *const [19]i64, grant_cap: usize, min_codes: usize) ?*SweepSlot {
 		var hash = std.hash.Wyhash.init(@intFromEnum(kind));
 		hash.update(std.mem.asBytes(&grant_cap));
 		hash.update(std.mem.asBytes(&min_codes));
 		hash.update(seq);
 		hash.update(std.mem.sliceAsBytes(freqs));
 		hash.update(std.mem.asBytes(prices));
-		return &self.sweep_slots[hash.final() % self.sweep_slots.len];
+		return self.sweep_slots.at(hash.final());
 	}
 
-	fn polishSlot(self: *OptimizerMemo, builder: encoding.Builder, ll: []const u8, dist: []const u8, llf: []const u32, df: []const u32) *PolishSlot {
+	fn polishSlot(self: *OptimizerMemo, builder: encoding.Builder, ll: []const u8, dist: []const u8, llf: []const u32, df: []const u32) ?*PolishSlot {
 		var hash = std.hash.Wyhash.init(0);
 		hash.update(&.{ @intCast(ll.len & 255), @intCast(ll.len >> 8), @intCast(dist.len), @intFromBool(builder.extra_seeds), builder.floor });
 		hash.update(ll);
 		hash.update(dist);
 		hash.update(std.mem.sliceAsBytes(llf));
 		hash.update(std.mem.sliceAsBytes(df));
-		return &self.polish_slots[hash.final() % self.polish_slots.len];
+		return self.polish_slots.at(hash.final());
 	}
 };
 
@@ -1316,6 +1316,27 @@ test "polish run costs: local deltas match whole-sequence oracles" {
 
 const PolishPassResult = struct { dp: i64, improved: bool };
 
+test "optimizer memo charges slots only once they are used" {
+	var memo = try OptimizerMemo.init(std.testing.allocator, 8192);
+	defer memo.deinit();
+	// Three tables of pointers; the slots themselves are about 31 MB.
+	const empty = memo.storageBytes();
+	try std.testing.expect(empty < 256 * 1024);
+	const input = [_]u8{ 2, 2, 2, 2, 0 };
+	var freqs = [_]u32{ 9, 0, 2, 1, 0 };
+	var prices = [_]i64{3} ** 19;
+	// The pass rewrites its sequence in place; each call needs the same key.
+	var seq = input;
+	_ = polishStructuralPass(&memo, &seq, &freqs, &prices, 5, 0);
+	try std.testing.expectEqual(1, memo.sweep_misses);
+	try std.testing.expect(memo.storageBytes() > empty);
+	const used = memo.storageBytes();
+	seq = input;
+	_ = polishStructuralPass(&memo, &seq, &freqs, &prices, 5, 0);
+	try std.testing.expectEqual(1, memo.sweep_hits);
+	try std.testing.expectEqual(used, memo.storageBytes());
+}
+
 test "sweep memo preserves moves, complete keys, collisions and ownership" {
 	var memo = try OptimizerMemo.init(std.testing.allocator, 1);
 	defer memo.deinit();
@@ -1376,7 +1397,7 @@ test "sweep memo preserves moves, complete keys, collisions and ownership" {
 	var seq = [_]u8{ 2, 2, 2, 2, 0 };
 	var freqs = [_]u32{ 9, 0, 2, 1, 0 };
 	var prices = [_]i64{3} ** 19;
-	const slot = &memo.sweep_slots[0];
+	const slot = memo.sweep_slots.at(0).?;
 	const result: PolishPassResult = .{ .dp = 0, .improved = false };
 	slot.save(.structural, &seq, &freqs, &prices, 5, 0, &seq, result);
 	try std.testing.expect(slot.replay(.section, &seq, &freqs, &prices, 5, 0) == null);
@@ -1448,7 +1469,8 @@ const PolishPass = struct {
 fn polishSectionPass(cache: ?*OptimizerMemo, alloc: std.mem.Allocator, seq: []u8, freqs: []const u32, clc: *const [19]i64) !PolishPassResult {
 	if (cache) |memo| {
 		if (seq.len <= 288) {
-			const slot = memo.sweepSlot(.section, seq, freqs, clc, 0, 0);
+			const slot = memo.sweepSlot(.section, seq, freqs, clc, 0, 0) orelse
+				return polishSectionPassUncached(alloc, seq, freqs, clc);
 			if (slot.replay(.section, seq, freqs, clc, 0, 0)) |result| {
 				memo.sweep_hits += 1;
 				return result;
@@ -1655,7 +1677,8 @@ const StructPass = struct {
 fn polishStructuralPass(cache: ?*OptimizerMemo, seq: []u8, freqs: []const u32, clc: *const [19]i64, grant_cap: usize, min_codes: usize) PolishPassResult {
 	if (cache) |memo| {
 		if (seq.len <= 288) {
-			const slot = memo.sweepSlot(.structural, seq, freqs, clc, grant_cap, min_codes);
+			const slot = memo.sweepSlot(.structural, seq, freqs, clc, grant_cap, min_codes) orelse
+				return polishStructuralPassUncached(seq, freqs, clc, grant_cap, min_codes);
 			if (slot.replay(.structural, seq, freqs, clc, grant_cap, min_codes)) |result| {
 				memo.sweep_hits += 1;
 				return result;
@@ -1984,7 +2007,8 @@ fn polishLengths(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?PolishResult 
 	llf[common.EOB] += 1;
 	if (p.memo) |memo| {
 		if (ll.len <= 288 and dist.len <= 32) {
-			const slot = memo.polishSlot(p.encoder(), ll, dist, llf, df);
+			const slot = memo.polishSlot(p.encoder(), ll, dist, llf, df) orelse
+				return polishLengthsFromFreqs(p, alloc, ll, dist, llf, df);
 			if (slot.valid and slot.ll_len == ll.len and slot.dist_len == dist.len and slot.t24 == p.extra_seeds and
 				slot.floor == p.floor and
 				std.mem.eql(u8, slot.lengths[0..ll.len], ll) and
@@ -2537,7 +2561,6 @@ const ReparseContext = struct {
 	read: ExploreRead,
 	stats: *ExploreStats,
 	graph: ir.Graph,
-	projection: *ProjectionMemo,
 	search: *BlockSearch,
 
 	fn feedbackGrade(self: *const ReparseContext) ExploreRead.Grade {
@@ -2547,9 +2570,14 @@ const ReparseContext = struct {
 	/// Whether the feedback controller's read of `encoded` is already cached.
 	pub fn cached(self: *ReparseContext, encoded: []const u8) bool {
 		const grade = self.feedbackGrade();
-		if (self.projection.caches[@intFromEnum(grade)].contains(encoded)) return true;
-		return grade == .full and if (self.search.states.getIndex(encoded)) |id|
-			self.search.state(id).polished[self.polisher.floor] else false;
+		const floor = self.polisher.floor;
+		if (self.search.states.getIndex(encoded)) |id| {
+			if (grade == .full and self.search.state(id).polished[floor]) return true;
+			if (grade != .assemble and self.search.projection(id, floor, grade).* != BlockSearch.unknown) return true;
+		}
+		// `BlockSearch.context` bound it to this block.
+		const shared = self.search.callerProjections(floor) orelse return false;
+		return shared.caches[@intFromEnum(grade)].contains(encoded);
 	}
 
 	/// The feedback controller's exploration read: production's full
@@ -2692,27 +2720,65 @@ fn repairDistFloor(p: Polisher, alloc: std.mem.Allocator, result: Block) !Block 
 const BlockSearch = struct {
 	const Recipe = struct { state: usize, floor: u8 };
 	const Walk = struct { recipe: Recipe, seed: usize, best: usize, remaining: usize = REPARSE_ROUNDS };
-	const Feedback = struct { search: feedback.Search, recipe: Recipe, live: bool = true };
+	/// `index` is the job's place in `feedback_jobs`; `bytes` is its share of
+	/// `feedback_bytes`, as last measured.
+	const Feedback = struct { search: feedback.Search, recipe: Recipe, index: u32, live: bool = true, bytes: usize = 0 };
 	const Work = union(enum) { polish: Recipe, walk: Walk, repair: usize, feedback: *Feedback };
 	const Operation = std.meta.Tag(Work);
+	/// Queued work in 16 bytes. An extended search queues several entries per
+	/// candidate per agenda and runs few of them before its budget ends, so
+	/// their size matters more than unpacking the ones that run.
+	const Entry = struct {
+		/// The recipe's state; the candidate to repair; or the feedback job's index.
+		subject: u32,
+		seed: u32 = 0,
+		best: u32 = 0,
+		operation: Operation,
+		floor: u8 = 0,
+		remaining: u8 = 0,
+
+		comptime { std.debug.assert(@sizeOf(Entry) == 16); }
+
+		fn pack(work: Work) Entry {
+			return switch (work) {
+				.polish => |recipe| .{ .operation = .polish, .subject = @intCast(recipe.state), .floor = recipe.floor },
+				.walk => |walk| .{ .operation = .walk, .subject = @intCast(walk.recipe.state), .floor = walk.recipe.floor,
+					.seed = @intCast(walk.seed), .best = @intCast(walk.best), .remaining = @intCast(walk.remaining) },
+				.repair => |id| .{ .operation = .repair, .subject = @intCast(id) },
+				.feedback => |job| .{ .operation = .feedback, .subject = job.index },
+			};
+		}
+
+		fn unpack(entry: Entry, jobs: []const *Feedback) Work {
+			return switch (entry.operation) {
+				.polish => .{ .polish = .{ .state = entry.subject, .floor = entry.floor } },
+				.walk => .{ .walk = .{ .recipe = .{ .state = entry.subject, .floor = entry.floor },
+					.seed = entry.seed, .best = entry.best, .remaining = entry.remaining } },
+				.repair => .{ .repair = entry.subject },
+				.feedback => .{ .feedback = jobs[entry.subject] },
+			};
+		}
+	};
+	/// Rotates among operation kinds, in discovery order within a kind.
+	/// Popped entries keep their storage until the agenda retires.
 	const Queue = struct {
 		const count = std.meta.fields(Operation).len;
-		items: [count]std.ArrayList(Work) = @splat(.empty),
+		items: [count]std.ArrayList(Entry) = @splat(.empty),
 		heads: [count]usize = @splat(0),
 		turn: usize = 0,
 
-		fn append(self: *Queue, a: std.mem.Allocator, work: Work) !void {
-			try self.items[@intFromEnum(std.meta.activeTag(work))].append(a, work);
+		fn append(self: *Queue, work: Work) !void {
+			try self.items[@intFromEnum(std.meta.activeTag(work))].append(Agenda.allocator, .pack(work));
 		}
 
-		fn pop(self: *Queue) ?Work {
+		fn pop(self: *Queue, jobs: []const *Feedback) ?Work {
 			for (0..count) |_| {
 				const i = self.turn;
 				self.turn = (i + 1) % count;
 				if (self.heads[i] == self.items[i].items.len) continue;
-				const work = self.items[i].items[self.heads[i]];
+				const entry = self.items[i].items[self.heads[i]];
 				self.heads[i] += 1;
-				return work;
+				return entry.unpack(jobs);
 			}
 			return null;
 		}
@@ -2721,27 +2787,63 @@ const BlockSearch = struct {
 			for (self.items, self.heads) |items, head| if (head != items.items.len) return false;
 			return true;
 		}
+
+		fn deinit(self: *Queue) void {
+			for (&self.items) |*items| items.deinit(Agenda.allocator);
+		}
+
+		fn bytes(self: *const Queue) usize {
+			var total: usize = 0;
+			for (self.items) |items| total += items.capacity * @sizeOf(Entry);
+			return total;
+		}
 	};
+	const unknown = std.math.maxInt(u32);
 	const State = struct {
 		bits: i64, eligible: bool, reparsable: bool,
 		// Full-portfolio fixed points, indexed by construction floor.
 		polished: [3]bool = @splat(false),
+		/// The candidate each read of this one produced, by construction floor
+		/// and grade (full, single). Both encodings are already in the table,
+		/// so remembering a read costs an index, not a second copy of each.
+		projected: [3][2]u32 = @splat(@splat(unknown)),
 	};
+	/// What one agenda has done with a candidate, per construction floor.
 	const Seen = struct {
 		done: [3]std.EnumSet(Operation) = @splat(std.EnumSet(Operation).initEmpty()),
-		next: [3]?usize = @splat(null),
+		/// The walk step's successor, once computed.
+		next: [3]u32 = @splat(unknown),
 	};
 	const Agenda = struct {
+		/// Queues and the seen-set grow by doubling and die with their agenda.
+		/// In the search arena every outgrown buffer and every retired agenda
+		/// would stay until the block is done, and a long search retires
+		/// thousands of agendas. A freeing allocator returns both; taking whole
+		/// pages for them instead cost 13 µs per block on small inputs.
+		const allocator = std.heap.smp_allocator;
 		parent: ?*Agenda,
 		seed: usize,
 		incumbent: usize,
 		feedback_start: usize,
 		primary: Queue = .{},
 		pending: Queue = .{},
-		seen: std.AutoHashMapUnmanaged(usize, Seen) = .empty,
+		seen: std.AutoHashMapUnmanaged(u32, Seen) = .empty,
 		steps: usize = 0,
+
+		fn deinit(self: *Agenda) void {
+			self.primary.deinit();
+			self.pending.deinit();
+			self.seen.deinit(allocator);
+		}
+
+		fn bytes(self: *const Agenda) usize {
+			return self.primary.bytes() + self.pending.bytes() +
+				@as(usize, self.seen.capacity()) * (@sizeOf(u32) + @sizeOf(Seen) + 1);
+		}
 	};
 
+	/// `a` allocates from `arena`; nothing in it is freed before the search ends.
+	arena: *std.heap.ArenaAllocator,
 	a: std.mem.Allocator,
 	scratch: *std.heap.ArenaAllocator,
 	options: Options,
@@ -2752,22 +2854,71 @@ const BlockSearch = struct {
 	sub: *std.heap.ArenaAllocator,
 	polish_states: *[2]std.heap.ArenaAllocator,
 	memo: ?*OptimizerMemo,
+	/// A caller's memo outlives this search, so reads are also published to
+	/// its projection cache; a memo the search owns would only repeat `projected`.
+	caller_memo: bool = false,
+	/// `State.projected` for the input, which has no table entry until serialized.
+	input_projected: [3][2]u32 = @splat(@splat(unknown)),
 	edges: ?ir.Graph = null,
 	session: *FeedbackSession,
 	stats: *ExploreStats,
 	states: std.StringArrayHashMapUnmanaged(State) = .empty,
-	agenda: *Agenda = undefined,
+	current: ?*Agenda = null,
+	/// One scratch and one decode cache for every feedback search: they are
+	/// stepped one at a time and keep nothing in either between steps.
+	feedback_scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+	feedback_decoded: feedback.Decoded = .init(std.heap.page_allocator),
 	work_limit: bool = false,
 	feedback_jobs: std.ArrayList(*Feedback) = .empty,
 	best: usize = 0,
+	feedback_bytes: usize = 0,
+	memory_limit: bool = false,
 
+	/// `run` retires every agenda it starts unless an error interrupts it.
 	fn deinit(self: *BlockSearch) void {
 		self.releaseFeedback(0);
+		self.feedback_scratch.deinit();
+		self.feedback_decoded.deinit();
+		var live = self.current;
+		while (live) |top| {
+			live = top.parent;
+			top.deinit();
+		}
+	}
+
+	/// The agenda whose work is running; older ones wait as its ancestors.
+	fn agenda(self: *const BlockSearch) *Agenda {
+		return self.current.?;
 	}
 
 	fn releaseFeedback(self: *BlockSearch, first: usize) void {
-		for (self.feedback_jobs.items[first..]) |job| if (job.live) { job.search.deinit(); };
+		for (self.feedback_jobs.items[first..]) |job| if (job.live) self.retire(job);
 		self.feedback_jobs.shrinkRetainingCapacity(first);
+	}
+
+	fn retire(self: *BlockSearch, job: *Feedback) void {
+		job.search.deinit();
+		job.live = false;
+		self.measure(job);
+	}
+
+	/// A job's size changes only when it is stepped, so each step re-measures
+	/// that one job; summing every suspended search each step would not scale.
+	fn measure(self: *BlockSearch, job: *Feedback) void {
+		const now = if (job.live) job.search.retainedBytes() else 0;
+		self.feedback_bytes = self.feedback_bytes - job.bytes + now;
+		job.bytes = now;
+	}
+
+	/// Search state that grows with the work done: candidates, agendas, the
+	/// match graph and suspended feedback searches with their working storage.
+	/// The block's own per-step scratch and the memo's bounded slots are not
+	/// search state and are not counted.
+	fn retained(self: *const BlockSearch) usize {
+		var bytes = self.arena.queryCapacity() + self.feedback_bytes + self.feedback_scratch.queryCapacity() + self.feedback_decoded.capacity();
+		var live = self.current;
+		while (live) |top| : (live = top.parent) bytes += top.bytes();
+		return bytes;
 	}
 
 	fn block(self: *BlockSearch, id: usize) !Block {
@@ -2792,7 +2943,7 @@ const BlockSearch = struct {
 	}
 
 	fn claim(self: *BlockSearch, recipe: Recipe, operation: Operation) bool {
-		const done = &self.agenda.seen.getPtr(recipe.state).?.done[recipe.floor];
+		const done = &self.agenda().seen.getPtr(@intCast(recipe.state)).?.done[recipe.floor];
 		if (done.contains(operation)) return false;
 		done.insert(operation);
 		return true;
@@ -2818,35 +2969,55 @@ const BlockSearch = struct {
 	}
 
 	fn offer(self: *BlockSearch, id: usize) !usize {
-		const seen = try self.agenda.seen.getOrPut(self.a, id);
+		const seen = try self.agenda().seen.getOrPut(Agenda.allocator, @intCast(id));
 		if (seen.found_existing) return id;
 		seen.value_ptr.* = .{};
 		if (self.options.search_budget != 0 and self.state(id).reparsable) {
 			const floors: []const u8 = if (self.options.min_dist_codes == 0) &.{0} else &.{ 0, self.options.min_dist_codes };
 			for (floors) |floor| {
 				const recipe: Recipe = .{ .state = id, .floor = floor };
-				try self.agenda.pending.append(self.a, .{ .polish = recipe });
-				try self.agenda.pending.append(self.a, .{ .walk = .{ .recipe = recipe, .seed = id, .best = id } });
+				try self.agenda().pending.append(.{ .polish = recipe });
+				try self.agenda().pending.append(.{ .walk = .{ .recipe = recipe, .seed = id, .best = id } });
 			}
-			if (!self.state(id).eligible) try self.agenda.pending.append(self.a, .{ .repair = id });
+			if (!self.state(id).eligible) try self.agenda().pending.append(.{ .repair = id });
 		}
 		return id;
+	}
+
+	/// Where a read's result is remembered. Invalidated by the next `record`.
+	fn projection(self: *BlockSearch, id: usize, floor: u8, grade: ExploreRead.Grade) *u32 {
+		const g = @intFromEnum(grade);
+		return if (id == 0) &self.input_projected[floor][g] else &self.states.values()[id].projected[floor][g];
+	}
+
+	fn callerProjections(self: *BlockSearch, floor: u8) ?*ProjectionMemo {
+		return if (self.caller_memo) &self.memo.?.projection[floor] else null;
 	}
 
 	fn project(self: *BlockSearch, id: usize, floor: u8, grade: ExploreRead.Grade) !usize {
 		const a = self.scratch.allocator();
 		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
-		const projection: ?*ProjectionMemo = if (self.memo) |memo| &memo.projection[floor] else null;
+		const shared = self.callerProjections(floor);
 		const g = @intFromEnum(grade);
 		if (grade == .full and self.state(id).polished[floor]) {
 			self.stats.hits[g] += 1;
 			return id;
 		}
-		if (projection) |cache| {
+		// An assembled read is the candidate itself; there is nothing to remember.
+		if (grade != .assemble) {
+			const known = self.projection(id, floor, grade).*;
+			if (known != unknown) {
+				self.stats.hits[g] += 1;
+				return self.offer(known);
+			}
+		}
+		if (shared) |cache| {
 			try cache.bind(self.program.raw(), self.program.prior(), p);
 			if (cache.caches[g].get(try self.encoded(id))) |value| {
 				self.stats.hits[g] += 1;
-				return self.record(value);
+				const result = try self.record(value);
+				self.projection(id, floor, grade).* = @intCast(result);
+				return result;
 			}
 		}
 		self.stats.reads[g] += 1;
@@ -2857,7 +3028,10 @@ const BlockSearch = struct {
 		const result = if (polished.bits == self.bits(id)) id else try self.record(try blockBytes(a, polished.block));
 		if (self.bits(result) != polished.bits) @panic("reparse serialized cost mismatch");
 		if (grade == .full and result != 0) self.states.values()[result].polished[floor] = true;
-		if (projection) |cache| if (grade != .assemble) try cache.remember(grade, try self.encoded(id), try self.encoded(result));
+		if (grade != .assemble) {
+			self.projection(id, floor, grade).* = @intCast(result);
+			if (shared) |cache| try cache.remember(grade, try self.encoded(id), try self.encoded(result));
+		}
 		return result;
 	}
 
@@ -2887,18 +3061,16 @@ const BlockSearch = struct {
 	fn context(self: *BlockSearch, floor: u8) !ReparseContext {
 		if (self.edges == null) self.edges = try reparse.candidatesForProgram(self.a, self.program);
 		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
-		const projection = &self.memo.?.projection[floor];
-		try projection.bind(self.program.raw(), self.program.prior(), p);
+		if (self.callerProjections(floor)) |shared| try shared.bind(self.program.raw(), self.program.prior(), p);
 		return .{ .polisher = p, .read = self.options.explore_read, .stats = self.stats,
-			.graph = self.edges.?,
-			.projection = projection, .search = self };
+			.graph = self.edges.?, .search = self };
 	}
 
 	fn compatible(self: *BlockSearch, id: usize) !void {
 		if (self.state(id).eligible) return;
 		// These are independent construction routes, not an alternative return.
-		try self.agenda.primary.append(self.a, .{ .polish = .{ .state = self.agenda.seed, .floor = self.options.min_dist_codes } });
-		try self.agenda.primary.append(self.a, .{ .repair = id });
+		try self.agenda().primary.append(.{ .polish = .{ .state = self.agenda().seed, .floor = self.options.min_dist_codes } });
+		try self.agenda().primary.append(.{ .repair = id });
 	}
 
 	fn canReparse(self: *const BlockSearch, candidate: Block) bool {
@@ -2909,12 +3081,12 @@ const BlockSearch = struct {
 	/// Advance one operation; duplicates and inapplicable work do not spend budget.
 	fn step(self: *BlockSearch, work: Work, primary: bool) !bool {
 		const sa = self.scratch.allocator();
-		const queue = if (primary) &self.agenda.primary else &self.agenda.pending;
+		const queue = if (primary) &self.agenda().primary else &self.agenda().pending;
 		switch (work) {
 			.polish => |recipe| {
 				if (!self.claim(recipe, .polish)) return false;
 				const id = try self.project(recipe.state, recipe.floor, .full);
-				if (self.state(id).reparsable) try queue.append(self.a, .{ .walk = .{
+				if (self.state(id).reparsable) try queue.append(.{ .walk = .{
 					.recipe = .{ .state = id, .floor = recipe.floor }, .seed = id, .best = id } })
 				else try self.compatible(id);
 			},
@@ -2924,7 +3096,7 @@ const BlockSearch = struct {
 				const repaired = try repairDistFloor(.{ .floor = self.options.min_dist_codes, .memo = self.memo, .offset = self.offset }, sa, try self.block(id));
 				const repaired_id = try self.record(try blockBytes(sa, repaired));
 				std.debug.assert(self.state(repaired_id).eligible);
-				try queue.append(self.a, .{ .polish = .{ .state = repaired_id, .floor = self.options.min_dist_codes } });
+				try queue.append(.{ .polish = .{ .state = repaired_id, .floor = self.options.min_dist_codes } });
 			},
 			.walk => |walk| {
 				if (!self.state(walk.recipe.state).reparsable) return false;
@@ -2937,16 +3109,20 @@ const BlockSearch = struct {
 					var ctx = try self.context(walk.recipe.floor);
 					const chosen = try ctx.step(sa, try self.block(walk.recipe.state), self.bits(walk.best));
 					const result = try self.record(try blockBytes(sa, chosen));
-					self.agenda.seen.getPtr(walk.recipe.state).?.next[walk.recipe.floor] = result;
+					self.agenda().seen.getPtr(@intCast(walk.recipe.state)).?.next[walk.recipe.floor] = @intCast(result);
 					break :blk result;
-				} else self.agenda.seen.getPtr(walk.recipe.state).?.next[walk.recipe.floor].?;
+				} else blk: {
+					const known = self.agenda().seen.getPtr(@intCast(walk.recipe.state)).?.next[walk.recipe.floor];
+					std.debug.assert(known != unknown);
+					break :blk @as(usize, known);
+				};
 				// Reuse the transition, not the caller's remaining rounds or record.
 				var next = walk;
 				next.recipe.state = id;
 				next.remaining -= 1;
 				if (self.bits(id) < self.bits(next.best)) next.best = id;
 				if (next.remaining != 0 and id != walk.recipe.state and self.state(id).reparsable)
-					try queue.append(self.a, .{ .walk = next })
+					try queue.append(.{ .walk = next })
 				else try self.finishWalk(next, queue);
 				return fresh;
 			},
@@ -2961,20 +3137,19 @@ const BlockSearch = struct {
 				if (primary and (status != .progress or limited)) {
 					const id = try self.record(job.search.best.bytes);
 					if (self.bits(id) < self.bits(job.recipe.state))
-						try queue.append(self.a, .{ .polish = .{ .state = id, .floor = job.recipe.floor } })
+						try queue.append(.{ .polish = .{ .state = id, .floor = job.recipe.floor } })
 					else try self.compatible(id);
 				} else if (!primary and job.search.best.bits < before) {
 					const id = try self.record(job.search.best.bytes);
-					try queue.append(self.a, .{ .polish = .{ .state = id, .floor = job.recipe.floor } });
+					try queue.append(.{ .polish = .{ .state = id, .floor = job.recipe.floor } });
 				}
 				if (status == .progress and primary and !limited) {
-					try self.agenda.primary.append(self.a, work);
-				} else if (status == .progress and self.options.search_budget != 0) {
-					try self.agenda.pending.append(self.a, work);
-				} else {
-					job.search.deinit();
-					job.live = false;
-				}
+					try self.agenda().primary.append(work);
+					self.measure(job);
+				} else if (status == .progress and self.options.search_budget != 0 and !self.memory_limit) {
+					try self.agenda().pending.append(work);
+					self.measure(job);
+				} else self.retire(job);
 			},
 		}
 		return true;
@@ -2982,7 +3157,7 @@ const BlockSearch = struct {
 
 	fn finishWalk(self: *BlockSearch, walk: Walk, queue: *Queue) !void {
 		if (self.bits(walk.best) < self.bits(walk.seed)) {
-			try queue.append(self.a, .{ .polish = .{ .state = walk.best, .floor = walk.recipe.floor } });
+			try queue.append(.{ .polish = .{ .state = walk.best, .floor = walk.recipe.floor } });
 			return;
 		}
 		const recipe: Recipe = .{ .state = walk.best, .floor = walk.recipe.floor };
@@ -2994,50 +3169,58 @@ const BlockSearch = struct {
 			return;
 		}
 		const job = try self.a.create(Feedback);
-		job.* = .{ .search = undefined, .recipe = recipe };
+		job.* = .{ .search = undefined, .recipe = recipe, .index = @intCast(self.feedback_jobs.items.len) };
 		var ctx = try self.context(recipe.floor);
-		try job.search.init(seed, ctx.graph, ctx.polisher.encoder(), self.offset, self.session);
+		try job.search.init(seed, ctx.graph, ctx.polisher.encoder(), self.offset, self.session, &self.feedback_scratch, &self.feedback_decoded);
 		errdefer job.search.deinit();
 		if (self.options.search_budget != 0) {
 			job.search.options.evaluations = std.math.maxInt(usize);
 			job.search.options.contexts = std.math.maxInt(usize);
 			if (self.options.search_budget == null) job.search.chart_stats.max_heap_entries = std.math.maxInt(usize);
 		}
-		try queue.append(self.a, .{ .feedback = job });
+		try queue.append(.{ .feedback = job });
 		try self.feedback_jobs.append(self.a, job);
+		self.measure(job);
 	}
 
 	fn start(self: *BlockSearch, id: usize, parent: ?*Agenda) !void {
-		self.agenda = try self.a.create(Agenda);
-		self.agenda.* = .{ .parent = parent, .seed = id, .incumbent = id, .feedback_start = self.feedback_jobs.items.len };
+		const fresh = try self.a.create(Agenda);
+		fresh.* = .{ .parent = parent, .seed = id, .incumbent = id, .feedback_start = self.feedback_jobs.items.len };
+		self.current = fresh;
 		_ = try self.offer(id);
-		try self.agenda.primary.append(self.a, .{ .polish = .{ .state = id, .floor = 0 } });
+		try fresh.primary.append(.{ .polish = .{ .state = id, .floor = 0 } });
 	}
 
 	fn run(self: *BlockSearch) !void {
 		try self.start(0, null);
 		while (true) {
 			_ = self.scratch.reset(SCRATCH_RESET);
-			const agenda = self.agenda;
-			if (agenda.primary.empty() and self.best != agenda.incumbent) {
+			const bytes = self.retained();
+			self.stats.peak_search_bytes = @max(self.stats.peak_search_bytes, bytes);
+			// Sticky: the candidate arena never shrinks, so resuming extended work
+			// after a release would only run back into the limit.
+			if (self.options.search_memory) |limit| self.memory_limit = self.memory_limit or bytes > limit;
+			const live = self.agenda();
+			if (live.primary.empty() and self.best != live.incumbent) {
 				// Finish the new record's own budget before resuming older work.
-				try self.start(self.best, agenda);
+				try self.start(self.best, live);
 				continue;
 			}
-			if (agenda.primary.pop()) |work| {
+			if (live.primary.pop(self.feedback_jobs.items)) |work| {
 				_ = try self.step(work, true);
-			} else if (!agenda.pending.empty() and
-				(self.options.search_budget == null or agenda.steps < self.options.search_budget.?)) {
-				if (try self.step(agenda.pending.pop().?, false)) {
-					agenda.steps += 1;
+			} else if (!live.pending.empty() and !self.memory_limit and
+				(self.options.search_budget == null or live.steps < self.options.search_budget.?)) {
+				if (try self.step(live.pending.pop(self.feedback_jobs.items).?, false)) {
+					live.steps += 1;
 					self.stats.frontier_steps += 1;
 				}
 			} else {
-				self.work_limit = self.work_limit or !agenda.pending.empty();
+				self.work_limit = self.work_limit or !live.pending.empty();
 				// Child agendas append their jobs while the parent is suspended.
-				self.releaseFeedback(agenda.feedback_start);
-				self.agenda = agenda.parent orelse break;
-				self.agenda.incumbent = self.best;
+				self.releaseFeedback(live.feedback_start);
+				self.current = live.parent;
+				live.deinit();
+				(self.current orelse break).incumbent = self.best;
 			}
 		}
 		std.debug.assert(self.feedback_jobs.items.len == 0);
@@ -3065,9 +3248,9 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 	var session: FeedbackSession = .{ .a = arena.allocator(), .record_trials = false,
 		.options = .{ .evaluations = FEEDBACK_EVALUATIONS, .order = options.feedback_policy.order, .cheap_contexts = options.feedback_policy.cheap_contexts } };
 	var stats: ExploreStats = .{};
-	var search: BlockSearch = .{ .a = arena.allocator(), .scratch = &scratch, .options = options,
+	var search: BlockSearch = .{ .arena = &arena, .a = arena.allocator(), .scratch = &scratch, .options = options,
 		.input = block, .input_bits = try blockCost(offset, block), .program = program, .offset = offset, .sub = sub, .polish_states = states,
-		.memo = if (memo) |*owned| owned else options.memo,
+		.memo = if (memo) |*owned| owned else options.memo, .caller_memo = options.memo != null,
 		.session = options.feedback_session orelse &session, .stats = options.stats orelse &stats };
 	defer search.deinit();
 	try search.run();
@@ -4029,6 +4212,10 @@ pub const SLOW_SEARCH_BUDGET: usize = 64;
 pub const Options = struct {
 	/// Additional work steps per starting point; null runs to exhaustion.
 	search_budget: ?usize = 0,
+	/// Bytes one block's search may retain (`ExploreStats.peak_search_bytes`)
+	/// before its extended work stops; null is unlimited. Ordinary work still
+	/// completes and may retain somewhat more.
+	search_memory: ?usize = null,
 	reparse: bool = true,
 	boundary_search: bool = false,
 	boundary_slack: u32 = (boundary.Options{}).slack,
@@ -4280,6 +4467,43 @@ test "a new record receives its own bounded search" {
 }
 
 
+test "a search memory limit stops extended work, and bounds an unlimited budget" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	// The losing-candidate witness above: extended work finds and retains more.
+	const hex = "9d932f8ec24014c6bf6e07040d822b902a1c09b609962b20918021249c008221582ec00d0807d89e0133860202816a50c5f05b45537629dddd2f1935f3be3f6fde930a00843ce3b3a8e63b0187c3817abdce7abd06207bff51a42e49e3f158fbfd5ec6983f890b60bbdd228976bbfd8810be55cc864d9204dff731c6b0dbed7ed87fa9b8582cf03c8fe974ca7c3e471283c1a058fd41d0ed769184245cd7a55aad72b95c00e2a2e2304912acb56c361b7cdf47128ee3d0eff789e338ff0b1fd947a311c61886c321e7f399d96c86e77948623299e4f700c05a8bebbaa9fd5aadc672b9248a227abd1ec7e3f13dc16ab54a8bb3a7d96c72bfdf739b980e52abd552a954fa411e4591e238ed5fae8310200c433a9d0ee572f9c9451004586b5f4670b224920249ba5eaf3a9d4ebadd6e4f8f1b8d862a958aa322bcd8c0df0dd27ff005";
+	var bytes: [hex.len / 2]u8 = undefined;
+	const input = try std.fmt.hexToBytes(&bytes, hex);
+	var ordinary: ExploreStats = .{};
+	_ = try optimizeDeflateBytes(.{ .stats = &ordinary }, a, input);
+	var extended: ExploreStats = .{};
+	_ = try optimizeDeflateBytes(.{ .search_budget = 64, .stats = &extended }, a, input);
+	try std.testing.expect(ordinary.peak_search_bytes > 0);
+	try std.testing.expect(extended.peak_search_bytes > ordinary.peak_search_bytes);
+
+	// Any search already exceeds a zero limit, so no extended step may run.
+	var refused: ExploreStats = .{};
+	const unextended = try optimizeDeflateBytes(.{ .search_budget = 64, .search_memory = 0, .stats = &refused }, a, input);
+	try std.testing.expect(inflateEql(input, unextended));
+	try std.testing.expectEqual(0, refused.frontier_steps);
+	try std.testing.expect(refused.frontier_limited > 0);
+	try std.testing.expectEqual(0, refused.frontier_exhausted);
+	try std.testing.expect(refused.peak_search_bytes < extended.peak_search_bytes);
+
+	// Without a step budget the limit is what ends the search. Ordinary work
+	// finishes after it, so the peak may pass the limit, but not by a search's
+	// worth: the bounded run's peak is the yardstick here.
+	const limit = ordinary.peak_search_bytes + (extended.peak_search_bytes - ordinary.peak_search_bytes) / 2;
+	var bounded: ExploreStats = .{};
+	const output = try optimizeDeflateBytes(.{ .search_budget = null, .search_memory = limit, .stats = &bounded }, a, input);
+	try std.testing.expect(inflateEql(input, output));
+	try std.testing.expect(bounded.frontier_steps > 0);
+	try std.testing.expect(bounded.frontier_limited > 0);
+	try std.testing.expect(bounded.peak_search_bytes > limit);
+	try std.testing.expect(bounded.peak_search_bytes < 2 * extended.peak_search_bytes);
+}
+
 test "unchanged stored blocks preserve padding at their original offset" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
@@ -4306,22 +4530,22 @@ test "a cached transition preserves another walk's remaining rounds" {
 	var tokens: [512]Token = undefined;
 	for (&tokens, 0..) |*token, i| token.* = .{ .lit = @truncate(i) };
 	const input = fixedHuffBlock(&tokens, true);
-	var search: BlockSearch = .{ .a = a, .scratch = &scratch, .options = .{},
+	var search: BlockSearch = .{ .arena = &arena, .a = a, .scratch = &scratch, .options = .{},
 		.input = input, .input_bits = try blockCost(0, input), .program = try ir.Program.decode(a, input, &.{}),
 		.offset = 0, .sub = &sub, .polish_states = &states, .memo = &memo, .session = &session, .stats = &stats };
 	defer search.deinit();
 	try search.start(0, null);
-	_ = search.agenda.primary.pop(); // Exercise the original Huffman seed directly.
+	_ = search.agenda().primary.pop(search.feedback_jobs.items); // Exercise the original Huffman seed directly.
 	const short: BlockSearch.Walk = .{ .recipe = .{ .state = 0, .floor = 0 }, .seed = 0, .best = 0, .remaining = 1 };
 	try std.testing.expect(try search.step(.{ .walk = short }, true));
-	const first = search.agenda.primary.pop().?;
+	const first = search.agenda().primary.pop(search.feedback_jobs.items).?;
 	try std.testing.expect(first == .polish);
 	try std.testing.expect(first.polish.state != 0);
 
 	var longer = short;
 	longer.remaining = 2;
 	try std.testing.expect(!try search.step(.{ .walk = longer }, true));
-	const resumed = search.agenda.primary.pop();
+	const resumed = search.agenda().primary.pop(search.feedback_jobs.items);
 	try std.testing.expect(resumed != null and resumed.? == .walk);
 	try std.testing.expectEqual(first.polish.state, resumed.?.walk.recipe.state);
 	try std.testing.expectEqual(1, resumed.?.walk.remaining);

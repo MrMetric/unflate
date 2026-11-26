@@ -755,7 +755,8 @@ fn buildClImpl(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []const u
 		// These bounds cover fixed and dynamic DEFLATE alphabets. Larger
 		// internal/test inputs retain the uncached builder's behavior.
 		if (ll_lengths.len <= 288 and dist_lengths.len <= 32) {
-			const slot = memo.slot(ll_lengths, dist_lengths, mode, builder.extra_seeds);
+			const slot = memo.slot(ll_lengths, dist_lengths, mode, builder.extra_seeds) orelse
+				return buildClUncached(builder, alloc, ll_lengths, dist_lengths, mode);
 			if (slot.valid and slot.ll_len == ll_lengths.len and slot.dist_len == dist_lengths.len and
 				slot.mode == mode and slot.extra_seeds == builder.extra_seeds and
 				std.mem.eql(u8, slot.lengths[0..ll_lengths.len], ll_lengths) and
@@ -1254,6 +1255,44 @@ pub fn runCosts(value: u8, prices: *const [19]i64) *const [MAX_CL_SEQ + 1]u16 {
 	else &nonzero_run_tables[@intCast(prices[value])][@intCast(prices[16])].costs;
 }
 
+/// Direct-mapped memo slots that exist only once used. A table sized for a
+/// long search would otherwise charge every slot to each small block: the
+/// optimizer's memo is created per block, and preallocated slots made its
+/// capacity a fixed ~31 MB of touched memory whatever the block needed.
+pub fn LazySlots(comptime Slot: type) type {
+	return struct {
+		const Self = @This();
+		arena: std.heap.ArenaAllocator,
+		table: []?*Slot,
+
+		pub fn init(a: A, capacity: usize) !Self {
+			const table = try a.alloc(?*Slot, capacity);
+			@memset(table, null);
+			return .{ .arena = .init(a), .table = table };
+		}
+		pub fn deinit(self: *Self) void {
+			const a = self.arena.child_allocator;
+			self.arena.deinit();
+			a.free(self.table);
+			self.* = undefined;
+		}
+		/// The slot `hash` maps to, default-initialized on first use. Null
+		/// when it cannot be allocated: a memo may always decline to remember.
+		pub fn at(self: *Self, hash: u64) ?*Slot {
+			const entry = &self.table[hash % self.table.len];
+			if (entry.* == null) {
+				const slot = self.arena.allocator().create(Slot) catch return null;
+				slot.* = .{};
+				entry.* = slot;
+			}
+			return entry.*;
+		}
+		pub fn storageBytes(self: *const Self) usize {
+			return self.table.len * @sizeOf(?*Slot) + self.arena.queryCapacity();
+		}
+	};
+}
+
 pub const Memo = struct {
 	const Slot = struct {
 		valid: bool = false,
@@ -1267,30 +1306,26 @@ pub const Memo = struct {
 		cl_lengths: [19]u8 = undefined,
 		header_bits: i64 = 0,
 	};
-	allocator: A,
-	slots: []Slot,
+	slots: LazySlots(Slot),
 	hits: u64 = 0,
 	misses: u64 = 0,
 	evictions: u64 = 0,
 	pub fn init(a: A, capacity: usize) !Memo {
 		if (capacity == 0) return error.InvalidCapacity;
-		const slots = try a.alloc(Slot, capacity);
-		for (slots) |*entry| entry.valid = false;
-		return .{ .allocator = a, .slots = slots };
+		return .{ .slots = try .init(a, capacity) };
 	}
 	pub fn deinit(self: *Memo) void {
-		self.allocator.free(self.slots);
+		self.slots.deinit();
 		self.* = undefined;
 	}
-	pub fn storageBytes(self: *const Memo) usize { return self.slots.len * @sizeOf(Slot); }
-	fn slot(self: *Memo, ll: []const u8, dist: []const u8, mode: Header, extra_seeds: bool) *Slot {
+	pub fn storageBytes(self: *const Memo) usize { return self.slots.storageBytes(); }
+	fn slot(self: *Memo, ll: []const u8, dist: []const u8, mode: Header, extra_seeds: bool) ?*Slot {
 		var hash = std.hash.Wyhash.init(0);
 		hash.update(&.{ @intCast(ll.len & 255), @intCast(ll.len >> 8), @intCast(dist.len), @intFromEnum(mode), @intFromBool(extra_seeds) });
 		hash.update(ll);
 		hash.update(dist);
-		return &self.slots[hash.final() % self.slots.len];
+		return self.slots.at(hash.final());
 	}
-
 };
 test "encoding memo: exact keys, collisions and result ownership" {
 	const a = std.testing.allocator;
