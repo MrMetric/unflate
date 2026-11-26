@@ -176,7 +176,7 @@ fn parseBlockInner(r: *BitReader, alloc: std.mem.Allocator) ParseError!Block {
 			.tokens = tokens.items,
 			.ll_lengths = &.{},
 			.dist_lengths = &.{},
-			.cl_lengths = [_]u8{0} ** 19,
+			.cl_lengths = @splat(0),
 			.cl_entries = &.{},
 			.encoding = .{},
 		} } };
@@ -188,7 +188,7 @@ fn parseBlockInner(r: *BitReader, alloc: std.mem.Allocator) ParseError!Block {
 		const hclen = r.read(4) + 4;
 		if (hlit > 286) return error.Malformed;
 
-		var cl_raw = [_]u8{0} ** 19;
+		var cl_raw: [19]u8 = @splat(0);
 		var i: usize = 0;
 		while (i < hclen) : (i += 1) cl_raw[HCLEN_ORDER[i]] = @intCast(r.read(3));
 		const cl = HuffDec.build(&cl_raw) orelse return error.Malformed;
@@ -394,7 +394,7 @@ pub fn assembleDeflate(
 }
 
 test "assembly rejects absent literal, distance, and EOB codes" {
-	var ll = [_]u8{0} ** (common.FIRST_LENGTH_SYMBOL + 1);
+	var ll: [common.FIRST_LENGTH_SYMBOL + 1]u8 = @splat(0);
 	var dist = [_]u8{0};
 	var tokens = [_]Token{.{ .lit = 65 }};
 	const cases = [_]u8{ 0, 1, 2 };
@@ -415,7 +415,7 @@ test "assembly rejects absent literal, distance, and EOB codes" {
 			.tokens = if (case == 2) tokens[0..0] else &tokens,
 			.ll_lengths = &ll,
 			.dist_lengths = &dist,
-			.cl_lengths = [_]u8{0} ** 19,
+			.cl_lengths = @splat(0),
 			.cl_entries = &.{},
 		} } };
 		var out: std.ArrayList(u8) = .empty;

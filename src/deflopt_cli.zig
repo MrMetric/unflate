@@ -21,8 +21,8 @@ const AT_FDCWD = linux.AT.FDCWD;
 fn sysErr(rc: usize) !usize {
 	const errno = linux.errno(rc);
 	if (errno != .SUCCESS) {
-		inline for (std.meta.fields(linux.E)) |field| {
-			if (errno == @field(linux.E, field.name)) return @field(anyerror, field.name);
+		inline for (comptime std.meta.fieldNames(linux.E)) |name| {
+			if (errno == @field(linux.E, name)) return @field(anyerror, name);
 		}
 		return error.UnknownErrno;
 	}
@@ -80,7 +80,7 @@ fn statxAt(pz: [*:0]const u8) !linux.Statx {
 }
 
 fn pathZ(alloc: std.mem.Allocator, path: []const u8) ![:0]const u8 {
-	return alloc.dupeZ(u8, path);
+	return alloc.dupeSentinel(u8, path, 0);
 }
 
 fn isatty(fd: i32) bool {
@@ -196,7 +196,7 @@ fn writeInplace(alloc: std.mem.Allocator, path: []const u8, data: []const u8, or
 	}
 	{
 		// Make the backup's dirent durable before touching the target.
-		const dirz = try alloc.dupeZ(u8, std.fs.path.dirname(path) orelse ".");
+		const dirz = try alloc.dupeSentinel(u8, std.fs.path.dirname(path) orelse ".", 0);
 		const dfd = try sysOpen(dirz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 		defer _ = linux.close(dfd);
 		_ = try sysErr(linux.fsync(dfd));

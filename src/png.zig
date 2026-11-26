@@ -1,6 +1,7 @@
 //! PNG/APNG framing, metadata policy and embedded zlib streams.
 
 const std = @import("std");
+const Crc32 = @import("zig_compat.zig").Crc32;
 const deflate = @import("deflopt.zig");
 const zlib = @import("zlib.zig");
 const byteio = @import("byteio.zig");
@@ -194,7 +195,7 @@ fn writePngChunkParts(a: std.mem.Allocator, out: *std.ArrayList(u8), typ: []cons
 	const start = out.items.len;
 	try out.appendSlice(a, typ);
 	for (parts) |part| try out.appendSlice(a, part);
-	try out.appendSlice(a, &wrU32be(std.hash.crc.Crc32.hash(out.items[start..])));
+	try out.appendSlice(a, &wrU32be(Crc32.hash(out.items[start..])));
 }
 
 /// Whether a chunk prevents rewriting IDAT without explicit removal permission.
@@ -276,7 +277,7 @@ fn optimizeWithChunkLimit(a: std.mem.Allocator, in: []const u8, options: Options
 			seen_iend = true;
 		}
 		unsafe_chunks = unsafe_chunks or (!idot and unsafePngChunk(typ));
-		const crc = std.hash.crc.Crc32.hash(in[pos + 4 .. pos + 8 + len]);
+		const crc = Crc32.hash(in[pos + 4 .. pos + 8 + len]);
 		if (crc != rdint_be(u32, in, pos + 8 + len)) return error.Malformed;
 		if (is_idat) {
 			if (color == .indexed and !seen_plte) return error.Malformed;
@@ -465,7 +466,7 @@ fn checkedChunks(a: std.mem.Allocator, bytes: []const u8) ![]Chunk {
 		const len = rdint_be(u32, bytes, pos);
 		try std.testing.expect(len <= bytes.len - pos - 12);
 		const end = pos + 8 + len;
-		try std.testing.expectEqual(std.hash.crc.Crc32.hash(bytes[pos + 4 .. end]), rdint_be(u32, bytes, end));
+		try std.testing.expectEqual(Crc32.hash(bytes[pos + 4 .. end]), rdint_be(u32, bytes, end));
 		try chunks.append(a, .{ .typ = bytes[pos + 4 .. pos + 8], .data = bytes[pos + 8 .. end] });
 		pos = end + 4;
 	}
@@ -508,7 +509,7 @@ test "PNG image data is split at the chunk limit" {
 	const a = arena.allocator();
 	const ihdr = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0 };
 	const stream = [_]u8{ 0x78, 0x01, 0x01, 0x02, 0x00, 0xfd, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01 };
-	var control = [_]u8{0} ** 22;
+	var control: [22]u8 = @splat(0);
 	control[3] = 1; // width
 	control[7] = 1; // height
 	control[17] = 1; // delay numerator

@@ -364,8 +364,8 @@ test "ZIP suffix survives roundtrip and optimization" {
 		"504b050600000000010001002f000000440000000700636f6d6d656e74";
 	var bytes: [hex.len / 2]u8 = undefined;
 	const base = try std.fmt.hexToBytes(&bytes, hex);
-	const long_suffix = [_]u8{0xa5} ** 65536;
-	var false_end = [_]u8{0} ** 22;
+	const long_suffix: [65536]u8 = @splat(0xa5);
+	var false_end: [22]u8 = @splat(0);
 	@memcpy(false_end[0..4], &ZIP_EOCD_SIG);
 	false_end[8] = 1;
 	false_end[10] = 1;
@@ -384,7 +384,7 @@ test "ZIP suffix survives roundtrip and optimization" {
 			}
 		}
 	}
-	const empty = ZIP_EOCD_SIG ++ [_]u8{0} ** 18;
+	const empty = ZIP_EOCD_SIG ++ @as([18]u8, @splat(0));
 	const empty_with_suffix = try std.mem.concat(a, u8, &.{ &empty, &long_suffix });
 	try std.testing.expectEqualSlices(u8, empty_with_suffix, try optimize(a, empty_with_suffix, .{}, false));
 }

@@ -369,7 +369,7 @@ pub fn hclenOf(cl_lengths: []const u8) usize {
 }
 
 fn clFreqOf(entries: []const ClEntry) [19]u32 {
-	var cl_freq = [_]u32{0} ** 19;
+	var cl_freq: [19]u32 = @splat(0);
 	for (entries) |e| switch (e.kind) {
 		.lit => cl_freq[e.val] += 1,
 		.rep16 => cl_freq[16] += 1,
@@ -487,7 +487,7 @@ test "CL run reconstruction: exact entries and tie order match sequence DP" {
 	var right: std.ArrayList(ClEntry) = .empty;
 	defer right.deinit(std.testing.allocator);
 	var seq: [MAX_CL_SEQ]u8 = @splat(0);
-	var costs = [_]u8{0} ** 19;
+	var costs: [19]u8 = @splat(0);
 	const boundaries = [_]usize{ 0, 1, 2, 3, 4, 6, 7, 10, 11, 12, 137, 138, 139, 140, 275, 276, 277, MAX_CL_SEQ };
 	// Include absent symbols: CL construction prices them at 7, whereas
 	// polish's internal guide prices them at 8. Do not conflate the two.
@@ -652,7 +652,7 @@ fn buildClGreedy(alloc: std.mem.Allocator, ll_lengths: []const u8, dist_lengths:
 	try entries.append(alloc, .{ .kind = .sep, .val = 0 });
 	try genClEntries(alloc, dist_lengths, &entries);
 	var freq = clFreqOf(entries.items);
-	var cl_lengths = [_]u8{0} ** 19;
+	var cl_lengths: [19]u8 = @splat(0);
 	freqToLengths(&freq, 7, &cl_lengths);
 	return .{
 		.entries = entries,
@@ -799,7 +799,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 		try entries.append(alloc, .{ .kind = .sep, .val = 0 });
 		try seed.append(alloc, dist_lengths, &entries);
 		var cur_freq = clFreqOf(entries.items);
-		var cur_lengths = [_]u8{0} ** 19;
+		var cur_lengths: [19]u8 = @splat(0);
 		freqToLengths(&cur_freq, 7, &cur_lengths);
 		const seed_cost = try clHeaderBits(&cur_lengths, entries.items);
 		if (best == null or seed_cost < best.?.header_bits) {
@@ -811,7 +811,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 			try e2.append(alloc, .{ .kind = .sep, .val = 0 });
 			try dpClSection(alloc, dist_lengths, &cur_lengths, &e2);
 			cur_freq = clFreqOf(e2.items);
-			cur_lengths = [_]u8{0} ** 19;
+			cur_lengths = @splat(0);
 			freqToLengths(&cur_freq, 7, &cur_lengths);
 			const cost = try clHeaderBits(&cur_lengths, e2.items);
 			if (cost < best.?.header_bits) {
@@ -823,13 +823,13 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 	// DP usage counts until a fixed point.
 	if (mode == .search) return best.?;
 	{
-		var cur_lengths = [_]u8{0} ** 19;
+		var cur_lengths: [19]u8 = @splat(0);
 		for (ll_lengths) |v| cur_lengths[v] = 5;
 		for (dist_lengths) |v| cur_lengths[v] = 5;
 		cur_lengths[16] = 5;
 		cur_lengths[17] = 5;
 		cur_lengths[18] = 5;
-		var prev = [_]u8{0} ** 19;
+		var prev: [19]u8 = @splat(0);
 		var have_prev = false;
 		for (0..6) |_| {
 			var e2: std.ArrayList(ClEntry) = .empty;
@@ -856,7 +856,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 			try seed.append(alloc, combined, &entries);
 			var cur_entries = entries;
 			var cur_freq = clFreqOf(cur_entries.items);
-			var cur_lengths = [_]u8{0} ** 19;
+			var cur_lengths: [19]u8 = @splat(0);
 			freqToLengths(&cur_freq, 7, &cur_lengths);
 			for (0..3) |_| {
 				const cost = try clHeaderBits(&cur_lengths, cur_entries.items);
@@ -868,7 +868,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 				if (clEntriesEql(cur_entries.items, e2.items)) break;
 				cur_entries = e2;
 				cur_freq = clFreqOf(cur_entries.items);
-				cur_lengths = [_]u8{0} ** 19;
+				cur_lengths = @splat(0);
 				freqToLengths(&cur_freq, 7, &cur_lengths);
 			}
 		}
@@ -889,7 +889,7 @@ fn clEntriesEql(a: []const ClEntry, b: []const ClEntry) bool {
 /// creation order. Count each symbol's occurrences among the first 2n-2
 /// items of the final pool to obtain its length.
 fn packageMergeCl(freq: *const [19]u32) [19]u8 {
-	var lengths = [_]u8{0} ** 19;
+	var lengths: [19]u8 = @splat(0);
 	var syms_buf: [19]u8 = undefined;
 	var n: usize = 0;
 	for (0..19) |s| {
@@ -919,7 +919,7 @@ fn packageMergeCl(freq: *const [19]u32) [19]u8 {
 	// bounded by 19 + 18 = 37 pool, 18 packages — round up generously.
 	var leaves: [19]Item = undefined;
 	for (0..n) |i| {
-		var c = [_]u8{0} ** 19;
+		var c: [19]u8 = @splat(0);
 		c[syms_buf[i]] = 1;
 		leaves[i] = .{ .w = freq[syms_buf[i]], .id = @intCast(i), .counts = c };
 	}
@@ -1027,7 +1027,7 @@ fn dynCostFromFreqs(
 	extra_bits: i64,
 	cl_model: Header,
 ) !i64 {
-	var ll_full = [_]u8{0} ** 286;
+	var ll_full: [286]u8 = @splat(0);
 	freqToLengths(ll_freq, 15, &ll_full);
 	const ll_lengths = trim(&ll_full, common.EOB + 1);
 	var dist_full: [30]u8 = undefined;
@@ -1349,7 +1349,7 @@ test "encoding memo: exact keys, collisions and result ownership" {
 	var memo = try Memo.init(a, 1);
 	defer memo.deinit();
 	var builder = Builder{ .memo = &memo };
-	var ll = [_]u8{0} ** (common.EOB + 1);
+	var ll: [common.EOB + 1]u8 = @splat(0);
 	ll[65] = 1;
 	ll[common.EOB] = 1;
 	const dist = [_]u8{1};

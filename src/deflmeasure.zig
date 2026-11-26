@@ -121,7 +121,7 @@ pub fn scan(data: []const u8) error{Malformed}!Statistics {
 			const hclen = r.read(4) + 4;
 			if (hlit > 286) return error.Malformed;
 
-			var cl_lengths = [_]u8{0} ** 19;
+			var cl_lengths: [19]u8 = @splat(0);
 			var i: usize = 0;
 			while (i < hclen) : (i += 1) {
 				cl_lengths[HCLEN_ORDER[i]] = @intCast(r.read(3));
@@ -133,7 +133,7 @@ pub fn scan(data: []const u8) error{Malformed}!Statistics {
 			// may straddle the hlit boundary, so decode the whole sequence in a
 			// single pass — decoding hlit then hdist separately would reject a
 			// legal crossing repeat (overshoot guard) and fail valid streams.
-			var combined = [_]u8{0} ** (MAX_SYMS + 32);
+			var combined: [MAX_SYMS + 32]u8 = @splat(0);
 			if (!parseClLengths(r, &cl, combined[0 .. hlit + hdist])) return error.Malformed;
 
 			const ll = HuffDec.build(combined[0..hlit]) orelse return error.Malformed;

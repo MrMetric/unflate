@@ -155,7 +155,7 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 		if (i >= index.count) continue;
 		const range = index.eligible(i, raw.len);
 		if (range.cut) cut += 1;
-		var best = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+		var best: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 		const limit = @min(@as(usize, common.MAX_MATCH_LENGTH), raw.len - pos);
 		// Read only where a source can need it: old >= 8 implies limit > 8.
 		const head: u64 = if (limit >= 8) std.mem.readInt(u64, joined[i..][0..8], .little) else 0;
@@ -223,14 +223,14 @@ fn candidatesReference(a: A, raw: []const u8, prior: []const u8) !Edges {
 	var items: std.ArrayList(Edge) = .empty;
 	defer items.deinit(std.heap.page_allocator);
 	var cut: usize = 0;
-	var previous = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+	var previous: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 	for (0..raw.len) |pos| {
 		const i = prior.len + pos;
 		offsets[pos] = @intCast(items.items.len);
 		if (i >= index.count) continue;
 		const range = index.eligible(i, raw.len);
 		if (range.cut) cut += 1;
-		var best = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+		var best: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 		const limit = @min(@as(usize, common.MAX_MATCH_LENGTH), raw.len - pos);
 		var j = range.rank;
 		while (j > range.lower) {
@@ -305,7 +305,7 @@ test "history matcher includes boundary-straddling prefixes and overlapping sour
 			const got = try candidatesWithHistory(a, raw, prior);
 			for (0..raw.len) |pos| {
 				const i = prior.len + pos;
-				var expected = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+				var expected: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 				for (1..@min(i, common.WINDOW_SIZE) + 1) |distance| {
 					var n: usize = 0;
 					while (n < common.MAX_MATCH_LENGTH and pos + n < raw.len and joined[i - distance + n] == joined[i + n]) n += 1;
@@ -495,7 +495,7 @@ test "match edges preserve nearest longest sources and overlapping copies" {
 	const raw = "ababababcdababababcdzzabababa";
 	const got = try candidates(a, raw);
 	for (0..raw.len) |i| {
-		var expected = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+		var expected: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 		for (1..i + 1) |distance| {
 			var length: usize = 0;
 			while (length < common.MAX_MATCH_LENGTH and i + length < raw.len and raw[i - distance + length] == raw[i + length]) length += 1;
@@ -544,7 +544,7 @@ test "indexed sources keep the prefix cap and 32768-byte window independent" {
 	// count as a chain-cap cutoff after falling out of the window.
 	try std.testing.expectEqual(@as(usize, 0), got.cut_positions);
 	for ([_]usize{ common.MAX_MATCH_LENGTH, 3000, 32767, common.WINDOW_SIZE, 32769, 39740, 39996 }) |pos| {
-		var expected = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
+		var expected: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 		var visited: usize = 0;
 		for (1..@min(pos, common.WINDOW_SIZE) + 1) |distance| {
 			var n: usize = 0;

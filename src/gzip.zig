@@ -1,6 +1,7 @@
 //! Gzip members, header integrity and BGZF preservation.
 
 const std = @import("std");
+const Crc32 = @import("zig_compat.zig").Crc32;
 const deflate = @import("deflopt.zig");
 const byteio = @import("byteio.zig");
 const rdint_le = byteio.rdint_le;
@@ -38,7 +39,7 @@ fn parseHeader(data: []const u8, integrity: bool) ?usize {
 	if (flg & FHCRC != 0) {
 		if (pos + 2 > data.len) return null;
 		const expected = rdint_le(u16, data, pos);
-		if (integrity and @as(u16, @truncate(std.hash.crc.Crc32.hash(data[0..pos]))) != expected) return null;
+		if (integrity and @as(u16, @truncate(Crc32.hash(data[0..pos]))) != expected) return null;
 		pos += 2;
 	}
 	if (pos + 8 > data.len) return null;

@@ -2,6 +2,7 @@
 //! Container framing and file policy live in the format modules.
 
 const std = @import("std");
+const Crc32 = @import("zig_compat.zig").Crc32;
 const common = @import("deflcommon.zig");
 const deflasm = @import("deflasm.zig");
 const reparse = @import("deflreparse.zig");
@@ -44,28 +45,28 @@ test "distance floor: built trees carry the configured codewords, inherited ones
 
 	// Only the single-symbol case changes; the filler takes the
 	// lowest absent index and the used symbol is forced to one bit.
-	var d = [_]u8{0} ** 30;
+	var d: [30]u8 = @splat(0);
 	d[5] = 3;
 	encoding.applyFloor(&d, p.floor);
 	try std.testing.expectEqual(@as(u8, 1), d[0]);
 	try std.testing.expectEqual(@as(u8, 1), d[5]);
 	try std.testing.expectEqual(@as(usize, 2), countNonzero(&d));
-	d = [_]u8{0} ** 30;
+	d = @splat(0);
 	d[0] = 1;
 	encoding.applyFloor(&d, p.floor);
 	try std.testing.expectEqual(@as(u8, 1), d[1]);
-	d = [_]u8{0} ** 30;
+	d = @splat(0);
 	d[3] = 1;
 	d[7] = 1;
 	encoding.applyFloor(&d, p.floor);
 	try std.testing.expectEqual(@as(usize, 2), countNonzero(&d));
 	try std.testing.expectEqual(@as(u8, 0), d[0]);
-	d = [_]u8{0} ** 30;
+	d = @splat(0);
 	encoding.applyFloor(&d, p.floor);
 	try std.testing.expectEqual(@as(usize, 0), countNonzero(&d));
 	for ([_]u8{ 0, 1 }) |level| {
 		p.floor = level;
-		d = [_]u8{0} ** 30;
+		d = @splat(0);
 		d[5] = 1;
 		encoding.applyFloor(&d, p.floor);
 		try std.testing.expectEqual(@as(usize, 1), countNonzero(&d));
@@ -182,10 +183,10 @@ test "optimizer memo: tree polish counts, nulls, ownership and mode" {
 	defer memo.deinit();
 
 	var p: Polisher = .{};
-	var tokens = [_]Token{.{ .lit = 65 }} ** 64;
+	var tokens: [64]Token = @splat(.{ .lit = 65 });
 	tokens[0] = .{ .lit = 66 };
 	// Deliberately give the rare literal the shortest code.
-	var seed_ll = [_]u8{0} ** (common.EOB + 1);
+	var seed_ll: [common.EOB + 1]u8 = @splat(0);
 	seed_ll[65] = 2;
 	seed_ll[66] = 1;
 	seed_ll[common.EOB] = 2;
@@ -222,7 +223,7 @@ test "optimizer memo: tree polish counts, nulls, ownership and mode" {
 	try std.testing.expect(saw_result);
 	p.extra_seeds = false;
 	// A minimal two-symbol tree has no profitable polish. Null is reusable.
-	var ll = [_]u8{0} ** (common.EOB + 1);
+	var ll: [common.EOB + 1]u8 = @splat(0);
 	ll[65] = 1;
 	ll[common.EOB] = 1;
 	var dist = [_]u8{1};
@@ -363,7 +364,7 @@ pub const OptimizerMemo = struct {
 		const polish_slots: encoding.LazySlots(PolishSlot) = .init(allocator, capacity);
 		const sweep_slots: encoding.LazySlots(SweepSlot) = .init(allocator, @min(capacity, 1024));
 		return .{ .allocator = allocator, .encoding = headers, .polish_slots = polish_slots, .stream_slots = stream_slots, .sweep_slots = sweep_slots,
-			.projection = [_]ProjectionMemo{.{ .inputs = std.heap.ArenaAllocator.init(allocator), .arena = std.heap.ArenaAllocator.init(allocator) }} ** 3 };
+			.projection = @splat(.{ .inputs = std.heap.ArenaAllocator.init(allocator), .arena = std.heap.ArenaAllocator.init(allocator) }) };
 	}
 
 	pub fn deinit(self: *OptimizerMemo) void {
@@ -489,11 +490,11 @@ fn precomputeMatchLits(alloc: std.mem.Allocator, tokens: []const Token, program:
 
 	const matches = try alloc.alloc(MatchInfo, nmatches);
 	var mi: usize = 0;
-	var base_ll_freq = [_]u32{0} ** 286;
+	var base_ll_freq: [286]u32 = @splat(0);
 
 	// Reuse a histogram that the emit pass clears as it visits entries.
 	// Per-match work is proportional to match length, not alphabet size.
-	var cnt = [_]u32{0} ** 256;
+	var cnt: [256]u32 = @splat(0);
 
 	for (tokens, 0..) |tok, i| {
 		if (!program.accepts(pos, tok)) @panic("candidate instruction changed program output");
@@ -664,7 +665,7 @@ fn optDynamic(
 	defer cost_scratch.deinit();
 
 	var ll_freq: [286]u32 = base_ll_freq;
-	var dist_freq = [_]u32{0} ** 30;
+	var dist_freq: [30]u32 = @splat(0);
 	var kept_extra: i64 = 0;
 	for (matches) |mi| {
 		if (drop_258 and mi.lc == 285) {
@@ -789,7 +790,7 @@ fn optDynamicBidir(
 	@memset(expanded, false);
 
 	var ll_freq: [286]u32 = base_ll_freq;
-	var dist_freq = [_]u32{0} ** 30;
+	var dist_freq: [30]u32 = @splat(0);
 	for (matches) |mi| {
 		ll_freq[mi.lc] += 1;
 		dist_freq[mi.dc] += 1;
@@ -1233,7 +1234,7 @@ fn polishExactRunBits(v: u8, count: u32, clc: *const [19]i64) i64 {
 test "polish run costs: exhaustive prices and short sequences match DP" {
 	var seq: [MAX_CL_SEQ]u8 = undefined;
 	var reference: [MAX_CL_SEQ + 1]i64 = undefined;
-	var clc = [_]i64{1} ** 19;
+	var clc: [19]i64 = @splat(1);
 	// All 4096 legal zero-run price combinations, every run length at once.
 	@memset(&seq, 0);
 	for (1..9) |literal| for (1..9) |r16| for (1..9) |r17| for (1..9) |r18| {
@@ -1322,7 +1323,7 @@ test "optimizer memo charges slots only once they are used" {
 	try std.testing.expect(empty < 4096);
 	const input = [_]u8{ 2, 2, 2, 2, 0 };
 	var freqs = [_]u32{ 9, 0, 2, 1, 0 };
-	var prices = [_]i64{3} ** 19;
+	var prices: [19]i64 = @splat(3);
 	// The pass rewrites its sequence in place; each call needs the same key.
 	var seq = input;
 	_ = polishStructuralPass(&memo, &seq, &freqs, &prices, 5, 0);
@@ -1394,7 +1395,7 @@ test "sweep memo preserves moves, complete keys, collisions and ownership" {
 	// each dependency, even those that might leave the measured answer tied.
 	var seq = [_]u8{ 2, 2, 2, 2, 0 };
 	var freqs = [_]u32{ 9, 0, 2, 1, 0 };
-	var prices = [_]i64{3} ** 19;
+	var prices: [19]i64 = @splat(3);
 	const slot = memo.sweep_slots.at(0).?;
 	const result: PolishPassResult = .{ .dp = 0, .improved = false };
 	slot.save(.structural, &seq, &freqs, &prices, 5, 0, &seq, result);
@@ -1495,7 +1496,7 @@ fn polishSectionPassUncached(alloc: std.mem.Allocator, seq: []u8, freqs: []const
 		}
 	}
 	const idx = idx_buf[0..ni];
-	var present_set = [_]bool{false} ** 16;
+	var present_set: [16]bool = @splat(false);
 	for (idx) |i| present_set[seq[i]] = true;
 	var present_buf: [16]u8 = undefined;
 	var np: usize = 0;
@@ -2235,7 +2236,7 @@ fn crossingOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 /// shared CL encoding without changing payload codewords or distance policy.
 fn paddedHeaderOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 	std.debug.assert(!h.is_fixed);
-	var lengths = [_]u8{0} ** (common.FIRST_LENGTH_SYMBOL + common.LEN_BASE.len);
+	var lengths: [common.FIRST_LENGTH_SYMBOL + common.LEN_BASE.len]u8 = @splat(0);
 	const minimum = trim(h.ll_lengths, common.EOB + 1).len;
 	@memcpy(lengths[0..minimum], h.ll_lengths[0..minimum]);
 	if (minimum == lengths.len) return null;
@@ -2696,7 +2697,7 @@ fn satisfiesDistFloor(result: Block, input: Block, want: u8) bool {
 fn repairDistFloor(p: Polisher, alloc: std.mem.Allocator, result: Block) !Block {
 	var h = result.body.huff;
 	std.debug.assert(!h.is_fixed);
-	var full = [_]u8{0} ** 30;
+	var full: [30]u8 = @splat(0);
 	@memcpy(full[0..h.dist_lengths.len], h.dist_lengths);
 	const n = countNonzero(&full);
 	if (n == 0) {
@@ -2760,7 +2761,7 @@ const BlockSearch = struct {
 	/// Rotates among operation kinds, in discovery order within a kind.
 	/// Popped entries keep their storage until the agenda retires.
 	const Queue = struct {
-		const count = std.meta.fields(Operation).len;
+		const count = std.meta.fieldNames(Operation).len;
 		items: [count]std.ArrayList(Entry) = @splat(.empty),
 		heads: [count]usize = @splat(0),
 		turn: usize = 0,
@@ -2808,7 +2809,7 @@ const BlockSearch = struct {
 	};
 	/// What one agenda has done with a candidate, per construction floor.
 	const Seen = struct {
-		done: [3]std.EnumSet(Operation) = @splat(std.EnumSet(Operation).initEmpty()),
+		done: [3]std.EnumSet(Operation) = @splat(std.EnumSet(Operation).empty),
 		/// The walk step's successor, once computed.
 		next: [3]u32 = @splat(unknown),
 	};
@@ -3328,12 +3329,12 @@ fn buildStreamPortfolio(p: Polisher, alloc: std.mem.Allocator, block: Block, pc:
 	const dyn_tokens_dp = try optDynamic(p, alloc, orig_tokens, pc.matches, pc.base_ll_freq, false, .search);
 	const fix = try optFixed(alloc, orig_tokens, pc.matches);
 
-	var raw_freq = [_]u32{0} ** 286;
+	var raw_freq: [286]u32 = @splat(0);
 	for (raw) |b| raw_freq[b] += 1;
 	const all_fix_cost = fixAllLitsCost(raw_freq[0..256]);
 	var raw_ll_freq: [286]u32 = raw_freq;
 	if (raw_ll_freq[common.EOB] == 0) raw_ll_freq[common.EOB] = 1;
-	var empty_dist = [_]u32{0} ** 30;
+	var empty_dist: [30]u32 = @splat(0);
 	const all_dyn_cost = try p.encoder().costFromFreqs(alloc, &raw_ll_freq, &empty_dist, 0, .full);
 
 	// Drop-285 search: gate on the INPUT holding a length-258 match to
@@ -3646,7 +3647,7 @@ fn fixedHuffBlock(tokens: []const Token, is_last: bool) Block {
 		.tokens = tokens,
 		.ll_lengths = &.{},
 		.dist_lengths = &.{},
-		.cl_lengths = [_]u8{0} ** 19,
+		.cl_lengths = @splat(0),
 		.cl_entries = &.{},
 	} } };
 }
@@ -4293,7 +4294,7 @@ fn verify(orig: []const u8, opt: ?[]const u8, checksum: Checksum) StreamError!Re
 	var d2 = flate.Decompress.init(&in2, .raw, &win2);
 	var b1: [65536]u8 = undefined;
 	var b2: [65536]u8 = undefined;
-	var crc = std.hash.crc.Crc32.init();
+	var crc = Crc32.init();
 	var adler = std.hash.Adler32{};
 	var length: u64 = 0;
 	while (true) {
@@ -4341,7 +4342,7 @@ test "stream interface owns extent, integrity, rollback and independent options"
 				try std.testing.expectEqual(8, result.consumed);
 				try std.testing.expectEqual(3, result.decoded_size);
 				try std.testing.expectEqual(@as(u32, switch (checksum) {
-					.none => 0, .crc32 => std.hash.crc.Crc32.hash("abc"), .adler32 => 0x024d0127,
+					.none => 0, .crc32 => Crc32.hash("abc"), .adler32 => 0x024d0127,
 				}), result.checksum);
 				try std.testing.expectEqualSlices(u8, "prefix", out.items[0..6]);
 
@@ -4359,7 +4360,7 @@ test "stream interface owns extent, integrity, rollback and independent options"
 	const info = try inspect(a, &input, .crc32);
 	try std.testing.expectEqual(8, info.consumed);
 	try std.testing.expectEqual(3, info.decoded_size);
-	try std.testing.expectEqual(std.hash.crc.Crc32.hash("abc"), info.checksum);
+	try std.testing.expectEqual(Crc32.hash("abc"), info.checksum);
 }
 
 test "stream verifier refuses changed output" {

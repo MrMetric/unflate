@@ -179,14 +179,14 @@ const HUFF_FAST_SYM_MASK = (1 << HUFF_FAST_SYM_BITS) - 1;
 
 pub const HuffDec = struct {
 	max_len: u32 = 0,
-	count: [16]u32 = [_]u32{0} ** 16,
-	first_code: [16]u32 = [_]u32{0} ** 16,
-	first_sym: [16]u32 = [_]u32{0} ** 16, // offset into syms[]
+	count: [16]u32 = @splat(0),
+	first_code: [16]u32 = @splat(0),
+	first_sym: [16]u32 = @splat(0), // offset into syms[]
 	syms: [MAX_SYMS]u16 = undefined,
 	n_syms: u32 = 0,
 	// Packed (code length, symbol+1), indexed by the next HUFF_FAST_BITS raw
 	// LSB-first stream bits. Zero means the prefix needs the canonical walk.
-	fast: [HUFF_FAST_SIZE]u16 = [_]u16{0} ** HUFF_FAST_SIZE,
+	fast: [HUFF_FAST_SIZE]u16 = @splat(0),
 
 	/// Build from code lengths. Returns null on over-complete code (Kraft sum
 	/// strictly greater than the full code space).
@@ -212,7 +212,7 @@ pub const HuffDec = struct {
 		if (kraft > (@as(u64, 1) << @intCast(max_len))) return null;
 
 		// Canonical code assignment (RFC 1951 §3.2.2).
-		var next_code: [16]u32 = [_]u32{0} ** 16;
+		var next_code: [16]u32 = @splat(0);
 		var code: u32 = 0;
 		var bits: u32 = 1;
 		while (bits <= max_len) : (bits += 1) {
@@ -221,7 +221,7 @@ pub const HuffDec = struct {
 			h.first_code[bits] = code;
 		}
 		// Symbols ordered by (length asc, symbol asc) — canonical order.
-		var offset: [16]u32 = [_]u32{0} ** 16;
+		var offset: [16]u32 = @splat(0);
 		var acc: u32 = 0;
 		len = 1;
 		while (len <= max_len) : (len += 1) {
@@ -297,7 +297,7 @@ pub const fixed_ll_lengths: [288]u8 = blk: {
 	while (i < 288) : (i += 1) a[i] = 8;
 	break :blk a;
 };
-pub const fixed_dist_lengths = [_]u8{5} ** 32;
+pub const fixed_dist_lengths: [32]u8 = @splat(5);
 
 pub fn fixedLL() HuffDec {
 	@setEvalBranchQuota(10000);
@@ -362,11 +362,11 @@ fn testDecoderParity(lengths: []const u8, state: *u64) !void {
 test "HuffDec prefix table matches canonical walk on valid and truncated inputs" {
 	var state: u64 = 0x6a34_d4e8_3a00_0001;
 
-	try testDecoderParity(&([_]u8{0} ** 19), &state);
-	var singleton = [_]u8{0} ** 19;
+	try testDecoderParity(&(@as([19]u8, @splat(0))), &state);
+	var singleton: [19]u8 = @splat(0);
 	singleton[7] = 1;
 	try testDecoderParity(&singleton, &state);
-	var long_incomplete = [_]u8{0} ** MAX_SYMS;
+	var long_incomplete: [MAX_SYMS]u8 = @splat(0);
 	for ([_]u8{ 1, 3, 4, 9, 10, 15 }, 0..) |len, sym| long_incomplete[sym] = len;
 	try testDecoderParity(&long_incomplete, &state);
 
@@ -378,7 +378,7 @@ test "HuffDec prefix table matches canonical walk on valid and truncated inputs"
 	// cover incomplete tables. The canonical walk is the pre-table oracle.
 	var tree: usize = 0;
 	while (tree < 128) : (tree += 1) {
-		var leaves = [_]u8{0} ** MAX_SYMS;
+		var leaves: [MAX_SYMS]u8 = @splat(0);
 		leaves[0] = 1;
 		leaves[1] = 1;
 		var n_leaves: usize = 2;
@@ -397,7 +397,7 @@ test "HuffDec prefix table matches canonical walk on valid and truncated inputs"
 		}
 		if (tree & 1 == 1 and n_leaves > 1) n_leaves -= 1;
 
-		var lengths = [_]u8{0} ** MAX_SYMS;
+		var lengths: [MAX_SYMS]u8 = @splat(0);
 		@memcpy(lengths[0..n_leaves], leaves[0..n_leaves]);
 		var i: usize = lengths.len;
 		while (i > 1) {
@@ -418,13 +418,13 @@ test "HuffDec prefix table matches canonical walk on valid and truncated inputs"
 pub fn HuffEnc(comptime n: usize) type {
 	return struct {
 		const Self = @This();
-		code: [n]u32 = [_]u32{0} ** n,
-		len: [n]u8 = [_]u8{0} ** n,
+		code: [n]u32 = @splat(0),
+		len: [n]u8 = @splat(0),
 
 		/// Build from `lengths` (len <= n). Returns null on over-complete code.
 		pub fn build(lengths: []const u8) ?Self {
 			var self = Self{};
-			var count: [16]u32 = [_]u32{0} ** 16;
+			var count: [16]u32 = @splat(0);
 			var max_len: u32 = 0;
 			for (lengths) |l| {
 				if (l > 0) {
@@ -441,7 +441,7 @@ pub fn HuffEnc(comptime n: usize) type {
 			}
 			if (kraft > (@as(u64, 1) << @intCast(max_len))) return null;
 
-			var next_code: [16]u32 = [_]u32{0} ** 16;
+			var next_code: [16]u32 = @splat(0);
 			var code: u32 = 0;
 			var bits: u32 = 1;
 			while (bits <= max_len) : (bits += 1) {
