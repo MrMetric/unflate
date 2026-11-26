@@ -112,6 +112,28 @@ pub fn candidatesWithHistory(a: A, raw: []const u8, prior: []const u8) !Edges {
 }
 
 pub fn candidatesForProgram(a: A, program: ir.Program) !Edges {
+	return build(a, program, false);
+}
+
+/// The same graph in exactly-sized allocations of its own, for a caller that
+/// holds it for a whole block search and accounts for its memory. The edge list
+/// is handed over rather than copied: on a 495 KB repetitive block the copy was
+/// a transient 34 MB on top of the list, and an arena rounds a request that
+/// size up by half again. Release with `freeOwned`.
+pub fn candidatesOwned(program: ir.Program) !Edges {
+	return build(std.heap.page_allocator, program, true);
+}
+
+pub fn freeOwned(edges: Edges) void {
+	std.heap.page_allocator.free(edges.offsets);
+	std.heap.page_allocator.free(edges.items);
+}
+
+pub fn ownedBytes(edges: Edges) usize {
+	return edges.offsets.len * @sizeOf(u32) + edges.items.len * @sizeOf(Edge);
+}
+
+fn build(a: A, program: ir.Program, owned: bool) !Edges {
 	const raw = program.raw();
 	const prior = program.prior();
 	ensure(prior.len <= common.WINDOW_SIZE);
@@ -122,13 +144,14 @@ pub fn candidatesForProgram(a: A, program: ir.Program) !Edges {
 	var index = try PrefixIndex.build(sa, program);
 	const joined = index.joined;
 	const positions = index.positions;
-	const offsets = try a.alloc(usize, raw.len + 1);
+	const offsets = try a.alloc(u32, raw.len + 1);
+	errdefer if (owned) a.free(offsets);
 	var items: std.ArrayList(Edge) = .empty;
 	defer items.deinit(std.heap.page_allocator);
 	var cut: usize = 0;
 	for (0..raw.len) |pos| {
 		const i = prior.len + pos;
-		offsets[pos] = items.items.len;
+		offsets[pos] = @intCast(items.items.len);
 		if (i >= index.count) continue;
 		const range = index.eligible(i, raw.len);
 		if (range.cut) cut += 1;
@@ -177,8 +200,10 @@ pub fn candidatesForProgram(a: A, program: ir.Program) !Edges {
 		// already the reference's ascending-distance DP tie order.
 		for (best) |edge| if (edge.length != 0) try items.append(std.heap.page_allocator, edge);
 	}
-	offsets[raw.len] = items.items.len;
-	return .{ .program = program, .offsets = offsets, .items = try a.dupe(Edge, items.items), .cut_positions = cut };
+	// At most thirty edges per position and a 32-bit position count.
+	offsets[raw.len] = @intCast(items.items.len);
+	const edges = if (owned) try items.toOwnedSlice(std.heap.page_allocator) else try a.dupe(Edge, items.items);
+	return .{ .program = program, .offsets = offsets, .items = edges, .cut_positions = cut };
 }
 
 /// The previous production matcher, retained as the differential oracle: a
@@ -194,14 +219,14 @@ fn candidatesReference(a: A, raw: []const u8, prior: []const u8) !Edges {
 	var index = try PrefixIndex.build(sa, program);
 	const joined = index.joined;
 	const positions = index.positions;
-	const offsets = try a.alloc(usize, raw.len + 1);
+	const offsets = try a.alloc(u32, raw.len + 1);
 	var items: std.ArrayList(Edge) = .empty;
 	defer items.deinit(std.heap.page_allocator);
 	var cut: usize = 0;
 	var previous = [_]Edge{.{ .distance = 0, .length = 0 }} ** 30;
 	for (0..raw.len) |pos| {
 		const i = prior.len + pos;
-		offsets[pos] = items.items.len;
+		offsets[pos] = @intCast(items.items.len);
 		if (i >= index.count) continue;
 		const range = index.eligible(i, raw.len);
 		if (range.cut) cut += 1;
@@ -233,7 +258,7 @@ fn candidatesReference(a: A, raw: []const u8, prior: []const u8) !Edges {
 		for (best) |edge| if (edge.length != 0) try items.append(std.heap.page_allocator, edge);
 		previous = best;
 	}
-	offsets[raw.len] = items.items.len;
+	offsets[raw.len] = @intCast(items.items.len);
 	return .{ .program = program, .offsets = offsets, .items = try a.dupe(Edge, items.items), .cut_positions = cut };
 }
 
@@ -264,7 +289,7 @@ test "class tracking and vector extension reproduce the reference matcher" {
 		const raw = data[prior_len..];
 		const expected = try candidatesReference(a, raw, prior);
 		const actual = try candidatesWithHistory(a, raw, prior);
-		try std.testing.expectEqualSlices(usize, expected.offsets, actual.offsets);
+		try std.testing.expectEqualSlices(u32, expected.offsets, actual.offsets);
 		try std.testing.expectEqualSlices(Edge, expected.items, actual.items);
 		try std.testing.expectEqual(expected.cut_positions, actual.cut_positions);
 	}
@@ -305,11 +330,11 @@ test "history matcher reaches distance 32768 and drops it as the window advances
 	@memset(prior, 0);
 	@memcpy(prior[0..4], "abca");
 	const got = try candidatesWithHistory(a, "abca", prior);
-	try std.testing.expectEqual(@as(usize, 1), got.offsets[1]);
+	try std.testing.expectEqual(1, got.offsets[1]);
 	try std.testing.expectEqualDeep(Edge{ .distance = common.WINDOW_SIZE, .length = 4 }, got.items[0]);
 	// At offset one the same source is too far away; the shifted source
 	// (prior[1]) is still exactly 32768 bytes behind and matches three bytes.
-	try std.testing.expectEqual(@as(usize, 2), got.offsets[2]);
+	try std.testing.expectEqual(2, got.offsets[2]);
 	try std.testing.expectEqualDeep(Edge{ .distance = common.WINDOW_SIZE, .length = 3 }, got.items[1]);
 	const expired = try candidatesWithHistory(a, "xabca", prior);
 	try std.testing.expectEqual(@as(usize, 0), expired.items.len);

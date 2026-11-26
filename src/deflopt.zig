@@ -2877,6 +2877,7 @@ const BlockSearch = struct {
 	/// `run` retires every agenda it starts unless an error interrupts it.
 	fn deinit(self: *BlockSearch) void {
 		self.releaseFeedback(0);
+		if (self.edges) |edges| reparse.freeOwned(edges);
 		self.feedback_scratch.deinit();
 		self.feedback_decoded.deinit();
 		var live = self.current;
@@ -2916,6 +2917,7 @@ const BlockSearch = struct {
 	/// search state and are not counted.
 	fn retained(self: *const BlockSearch) usize {
 		var bytes = self.arena.queryCapacity() + self.feedback_bytes + self.feedback_scratch.queryCapacity() + self.feedback_decoded.capacity();
+		if (self.edges) |edges| bytes += reparse.ownedBytes(edges);
 		var live = self.current;
 		while (live) |top| : (live = top.parent) bytes += top.bytes();
 		return bytes;
@@ -3059,7 +3061,7 @@ const BlockSearch = struct {
 	}
 
 	fn context(self: *BlockSearch, floor: u8) !ReparseContext {
-		if (self.edges == null) self.edges = try reparse.candidatesForProgram(self.a, self.program);
+		if (self.edges == null) self.edges = try reparse.candidatesOwned(self.program);
 		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
 		if (self.callerProjections(floor)) |shared| try shared.bind(self.program.raw(), self.program.prior(), p);
 		return .{ .polisher = p, .read = self.options.explore_read, .stats = self.stats,

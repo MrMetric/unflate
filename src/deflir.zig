@@ -99,7 +99,8 @@ pub fn matchSymbols(length: u16, distance: u16) SymbolMask {
 /// The matcher supplies a bounded subset of legal matches, not all programs.
 pub const Graph = struct {
 	program: Program,
-	offsets: []const usize,
+	/// `items` index of each position's first edge, and one past the last.
+	offsets: []const u32,
 	items: []const Edge,
 	cut_positions: usize,
 
