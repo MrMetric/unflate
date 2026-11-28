@@ -31,6 +31,38 @@ fn matchLengthFrom(raw: []const u8, src: usize, pos: usize, limit: usize, known:
 fn matchLength(raw: []const u8, src: usize, pos: usize, limit: usize) u16 {
 	return matchLengthFrom(raw, src, pos, limit, 3);
 }
+/// The match length of `src` at `i` when it can exceed `old`, else zero.
+/// An improving source must match the first eight bytes and the last eight
+/// of the known prefix, including the first byte beyond it. Both checks are
+/// required; the head first rejects short matches with one load. `head` is
+/// those eight bytes at `i`, read only where a source can need them:
+/// old >= 8 implies limit > 8.
+inline fn improvement(joined: []const u8, src: usize, i: usize, limit: usize, head: u64, old: usize) usize {
+	if (old >= 8) {
+		if (std.mem.readInt(u64, joined[src..][0..8], .little) != head) return 0;
+		const tail = old - 7;
+		if (std.mem.readInt(u64, joined[src + tail ..][0..8], .little) != std.mem.readInt(u64, joined[i + tail ..][0..8], .little)) return 0;
+		return matchLengthFrom(joined, src, i, limit, 8);
+	}
+	if (old >= 3 and joined[src + old] != joined[i + old]) return 0;
+	return matchLengthFrom(joined, src, i, limit, 3);
+}
+/// Offer `src` to its distance class. True when the class then holds a match
+/// of `limit` bytes, which no older source in the class can improve.
+/// `carried` is the distance of a best the class started from, or zero: a
+/// source nearer than that one wins a tie with it, so it only has to reach
+/// its length.
+inline fn offer(joined: []const u8, src: usize, i: usize, limit: usize, head: u64, best: *Edge, carried: *usize) bool {
+	const d = i - src;
+	const old: usize = @as(usize, best.length) - @intFromBool(d < carried.*);
+	if (old == limit) return true;
+	const n = improvement(joined, src, i, limit, head, old);
+	if (n > old) {
+		best.* = .{ .distance = @intCast(d), .length = @intCast(n) };
+		carried.* = 0;
+	}
+	return n == limit;
+}
 // Prefix occurrences are grouped in position order. This exposes the same
 // nearest 1024/window-limited source set as the reference hash chain, while
 // allowing a saturated distance class to skip its remaining occurrences.
@@ -58,12 +90,16 @@ const PrefixIndex = struct {
 	joined: []const u8,
 	count: usize,
 	positions: []u32,
+	/// The byte before each occurrence, in the order of `positions`; zero for
+	/// position 0, which has none.
+	left: []u8,
 	groups: std.AutoHashMapUnmanaged(u32, Group),
 
 	fn build(sa: A, program: ir.Program) !PrefixIndex {
 		const joined = program.bytes;
 		const count = joined.len - @min(joined.len, 2);
 		const positions = try sa.alloc(u32, count);
+		const left = try sa.alloc(u8, count);
 		var groups: std.AutoHashMapUnmanaged(u32, Group) = .empty;
 		for (0..count) |i| {
 			const entry = try groups.getOrPut(sa, prefix(joined, i));
@@ -80,6 +116,7 @@ const PrefixIndex = struct {
 		for (0..count) |i| {
 			const group = groups.getPtr(prefix(joined, i)).?;
 			positions[group.start + group.cursor] = @intCast(i);
+			left[group.start + group.cursor] = if (i == 0) 0 else joined[i - 1];
 			group.cursor += 1;
 		}
 		group_it = groups.valueIterator();
@@ -87,7 +124,7 @@ const PrefixIndex = struct {
 		// Include sources whose three-byte prefix straddles the block boundary;
 		// overlapping DEFLATE copies may legally read their own produced bytes.
 		for (0..@min(program.history, count)) |i| groups.getPtr(prefix(joined, i)).?.cursor += 1;
-		return .{ .joined = joined, .count = count, .positions = positions, .groups = groups };
+		return .{ .joined = joined, .count = count, .positions = positions, .left = left, .groups = groups };
 	}
 
 	const Range = struct { lower: usize, rank: usize, cut: bool };
@@ -133,6 +170,162 @@ pub fn ownedBytes(edges: Edges) usize {
 	return edges.offsets.len * @sizeOf(u32) + edges.items.len * @sizeOf(Edge);
 }
 
+fn classEnd(class: usize) usize {
+	return @as(usize, common.DIST_BASE[class]) + (@as(usize, 1) << common.DIST_EXTRA[class]) - 1;
+}
+
+/// The nearest longest eligible source of position `i` per distance symbol,
+/// by visiting every source in `range`, nearest first.
+fn walk(index: *const PrefixIndex, i: usize, range: PrefixIndex.Range, limit: usize, best: *[30]Edge) void {
+	const joined = index.joined;
+	const positions = index.positions;
+	const head: u64 = if (limit >= 8) std.mem.readInt(u64, joined[i..][0..8], .little) else 0;
+	// Sources arrive nearest first, so the distance symbol only grows.
+	var dc: usize = 0;
+	var class_end: usize = 1;
+	var j = range.rank;
+	while (j > range.lower) {
+		j -= 1;
+		const src: usize = positions[j];
+		const d = i - src;
+		while (d > class_end) {
+			dc += 1;
+			class_end = classEnd(dc);
+		}
+		std.debug.assert(common.distCodeTable[d].code == dc);
+		const old: usize = best[dc].length;
+		ensure(old < limit); // Saturated classes are skipped as a unit.
+		const n = improvement(joined, src, i, limit, head, old);
+		if (n > old) best[dc] = .{ .distance = @intCast(d), .length = @intCast(n) };
+		if (n == limit) {
+			// No older source in this distance-symbol interval can
+			// improve its nearest longest edge. The eligible prefix
+			// count/cap was fixed above, so skipping cannot extend it.
+			j = if (i <= class_end) range.lower else lowerPosition(positions, range.lower, j, i - class_end);
+		}
+	}
+}
+
+/// What one position's answer says about the next position's.
+///
+/// Let `p = i - 1`, and take a source `s` of `i` whose preceding byte equals
+/// the byte before `i`. Then `s - 1` matched at `p` at the same distance,
+/// hence in the same distance class, and `s` matches at `i` exactly one byte
+/// less than `s - 1` did at `p`. If `s - 1` was an eligible source of `p`,
+/// the class's answer at `p`, distance `d` and length `n`, bounds it:
+///
+/// - `s - 1` nearer than `d` matched fewer than `n` bytes, since the answer
+///   is the nearest of the longest;
+/// - `s - 1` farther than `d` matched at most `n` bytes, unless `n` was
+///   capped at `p`'s limit: a capped class is not compared past its answer.
+///
+/// The source at distance `d` itself matches `n - 1` bytes at `i` (more when
+/// `n` was capped, which one comparison settles). So when it is eligible at
+/// `i` and at least three bytes long, it is the class's best so far and no
+/// such `s` displaces it: the nearer ones are shorter, the farther ones no
+/// longer, and a tie goes to the nearer source. The class starts from that
+/// carried answer and visits only the sources this does not cover:
+///
+/// - *fresh* ones, whose preceding byte differs from the byte before `i`;
+/// - those whose predecessor was older than `p`'s oldest eligible source (the
+///   prefix cap counts occurrences of a different prefix at `p`);
+/// - when `n` was capped and the carried match no longer fills the limit,
+///   those from the carried source on.
+///
+/// Covered sources are passed over by comparing their preceding bytes, which
+/// `PrefixIndex.left` holds contiguously, a vector at a time. On flat and
+/// periodic image data nearly every source is covered, and a class whose
+/// answer persists costs a few vector compares instead of a visit per source.
+/// The result is the same as `walk`'s at every position: the differential
+/// against `candidatesReference` and the brute-force tests below hold both.
+const Carry = struct {
+	const none = std.math.maxInt(usize);
+	/// Fewer eligible sources than this take the plain walk. The carried walk
+	/// costs more per visited source, and a position with few sources has few
+	/// to pass over. The choice does not change the answer. Measured: 128, 256
+	/// and 512 are within 1% of each other in total over a 19-image panel;
+	/// 512 is the one that leaves non-repetitive image data no slower than the
+	/// plain walk alone.
+	const crowded = 512;
+
+	/// The previous position's answer, its length limit, its oldest eligible
+	/// source, and the classes whose answer is at least four bytes long.
+	best: [30]Edge = @splat(.{ .distance = 0, .length = 0 }),
+	limit: usize = 0,
+	oldest: usize = none,
+	classes: u32 = 0,
+
+	fn walk(self: *const Carry, index: *const PrefixIndex, i: usize, range: PrefixIndex.Range, limit: usize, best: *[30]Edge) void {
+		const joined = index.joined;
+		const positions = index.positions;
+		const left = index.left;
+		const oldest: usize = positions[range.lower];
+		// Per class: the carried answer's distance until a nearer source
+		// replaces it, and the first position its coverage reaches.
+		var carried: [30]usize = @splat(0);
+		var covered_from: [30]usize = @splat(none);
+		var classes = if (self.oldest == none) 0 else self.classes;
+		while (classes != 0) : (classes &= classes - 1) {
+			const class = @ctz(classes);
+			const previous = self.best[class];
+			const src = i - previous.distance;
+			if (src < oldest) continue;
+			var n: usize = previous.length - 1;
+			var from = self.oldest + 1;
+			if (previous.length == self.limit) {
+				n = matchLengthFrom(joined, src, i, limit, @min(n, limit));
+				if (n < limit) from = @max(from, src + 1);
+			}
+			best[class] = .{ .distance = previous.distance, .length = @intCast(n) };
+			carried[class] = previous.distance;
+			covered_from[class] = from;
+		}
+		const head: u64 = if (limit >= 8) std.mem.readInt(u64, joined[i..][0..8], .little) else 0;
+		const before: u8 = joined[i - 1];
+		// Sources arrive nearest first, so the distance symbol only grows.
+		var dc: usize = 0;
+		var class_end: usize = 1;
+		var j = range.rank;
+		visit: while (j > range.lower) {
+			const nearest: usize = positions[j - 1];
+			while (i - nearest > class_end) {
+				dc += 1;
+				class_end = classEnd(dc);
+			}
+			std.debug.assert(common.distCodeTable[i - nearest].code == dc);
+			if (nearest < covered_from[dc]) {
+				j -= 1;
+				if (offer(joined, nearest, i, limit, head, &best[dc], &carried[dc]))
+					j = if (i <= class_end) range.lower else lowerPosition(positions, range.lower, j, i - class_end);
+				continue;
+			}
+			// Sources from `bound` on are in this class and covered. Positions
+			// ascend, so a chunk is covered when its oldest source is.
+			const bound = @max(covered_from[dc], i -| class_end);
+			inline for (.{ 32, 8, 1 }) |W| {
+				const Lanes = switch (W) {
+					32 => u32,
+					8 => u8,
+					else => u1,
+				};
+				while (j - range.lower >= W and positions[j - W] >= bound) {
+					const lefts: @Vector(W, u8) = left[j - W ..][0..W].*;
+					var fresh: Lanes = @bitCast(lefts != @as(@Vector(W, u8), @splat(before)));
+					j -= W;
+					while (fresh != 0) {
+						const lane = W - 1 - @as(usize, @clz(fresh));
+						fresh &= ~(@as(Lanes, 1) << @intCast(lane));
+						if (offer(joined, positions[j + lane], i, limit, head, &best[dc], &carried[dc])) {
+							j = if (i <= class_end) range.lower else lowerPosition(positions, range.lower, j + lane, i - class_end);
+							continue :visit;
+						}
+					}
+				}
+			}
+		}
+	}
+};
+
 fn build(a: A, program: ir.Program, owned: bool) !Edges {
 	const raw = program.raw();
 	const prior = program.prior();
@@ -142,13 +335,12 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 	defer scratch.deinit();
 	const sa = scratch.allocator();
 	var index = try PrefixIndex.build(sa, program);
-	const joined = index.joined;
-	const positions = index.positions;
 	const offsets = try a.alloc(u32, raw.len + 1);
 	errdefer if (owned) a.free(offsets);
 	var items: std.ArrayList(Edge) = .empty;
 	defer items.deinit(std.heap.page_allocator);
 	var cut: usize = 0;
+	var carry: Carry = .{};
 	for (0..raw.len) |pos| {
 		const i = prior.len + pos;
 		offsets[pos] = @intCast(items.items.len);
@@ -157,48 +349,21 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 		if (range.cut) cut += 1;
 		var best: [30]Edge = @splat(.{ .distance = 0, .length = 0 });
 		const limit = @min(@as(usize, common.MAX_MATCH_LENGTH), raw.len - pos);
-		// Read only where a source can need it: old >= 8 implies limit > 8.
-		const head: u64 = if (limit >= 8) std.mem.readInt(u64, joined[i..][0..8], .little) else 0;
-		// Sources arrive nearest first, so the distance symbol only grows.
-		var dc: usize = 0;
-		var class_end: usize = 1;
-		var j = range.rank;
-		while (j > range.lower) {
-			j -= 1;
-			const src: usize = positions[j];
-			const d = i - src;
-			while (d > class_end) {
-				dc += 1;
-				class_end = @as(usize, common.DIST_BASE[dc]) + (@as(usize, 1) << common.DIST_EXTRA[dc]) - 1;
-			}
-			std.debug.assert(common.distCodeTable[d].code == dc);
-			const old = best[dc].length;
-			ensure(old < limit); // Saturated classes are skipped as a unit.
-			var n: usize = undefined;
-			if (old >= 8) {
-				// An improving source must match the first eight bytes and
-				// the last eight of the known prefix, including the first
-				// byte beyond it. Both checks are required; the head first
-				// rejects short matches with one load.
-				if (std.mem.readInt(u64, joined[src..][0..8], .little) != head) continue;
-				const tail = old - 7;
-				if (std.mem.readInt(u64, joined[src + tail ..][0..8], .little) != std.mem.readInt(u64, joined[i + tail ..][0..8], .little)) continue;
-				n = matchLengthFrom(joined, src, i, limit, 8);
-			} else {
-				if (old >= 3 and joined[src + old] != joined[i + old]) continue;
-				n = matchLengthFrom(joined, src, i, limit, 3);
-			}
-			if (n > old) best[dc] = .{ .distance = @intCast(d), .length = @intCast(n) };
-			if (n == limit) {
-				// No older source in this distance-symbol interval can
-				// improve its nearest longest edge. The eligible prefix
-				// count/cap was fixed above, so skipping cannot extend it.
-				j = if (i <= class_end) range.lower else lowerPosition(positions, range.lower, j, i - class_end);
-			}
-		}
+		if (range.rank - range.lower < Carry.crowded)
+			walk(&index, i, range, limit, &best)
+		else
+			carry.walk(&index, i, range, limit, &best);
 		// Distance-symbol intervals are disjoint and ordered, so this is
 		// already the reference's ascending-distance DP tie order.
-		for (best) |edge| if (edge.length != 0) try items.append(std.heap.page_allocator, edge);
+		carry.classes = 0;
+		for (best, 0..) |edge, class| {
+			if (edge.length == 0) continue;
+			try items.append(std.heap.page_allocator, edge);
+			if (edge.length >= 4) carry.classes |= @as(u32, 1) << @intCast(class);
+		}
+		carry.best = best;
+		carry.limit = limit;
+		carry.oldest = if (range.lower < range.rank) index.positions[range.lower] else Carry.none;
 	}
 	// At most thirty edges per position and a 32-bit position count.
 	offsets[raw.len] = @intCast(items.items.len);
@@ -262,18 +427,20 @@ fn candidatesReference(a: A, raw: []const u8, prior: []const u8) !Edges {
 	return .{ .program = program, .offsets = offsets, .items = try a.dupe(Edge, items.items), .cut_positions = cut };
 }
 
-test "class tracking and vector extension reproduce the reference matcher" {
+test "class tracking, vector extension and carried answers reproduce the reference matcher" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
-	const a = arena.allocator();
 	var prng = std.Random.DefaultPrng.init(0x6d61746368);
 	const random = prng.random();
-	const buf = try a.alloc(u8, common.WINDOW_SIZE + 12001);
-	for (0..40) |trial| {
+	const buf = try std.testing.allocator.alloc(u8, common.WINDOW_SIZE + 24001);
+	defer std.testing.allocator.free(buf);
+	for (0..160) |trial| {
+		_ = arena.reset(.retain_capacity);
+		const a = arena.allocator();
 		// Small alphabets, periodic structure and long runs saturate the
 		// 1024-occurrence cap and every distance class; sparse mutations
 		// place match ends at every vector-lane offset.
-		const n = if (trial % 4 == 0) 2000 + random.intRangeAtMost(usize, 0, 1500) else 3001 + random.intRangeAtMost(usize, 0, 9000);
+		const n = if (trial % 4 == 0) 2000 + random.intRangeAtMost(usize, 0, 1500) else 3001 + random.intRangeAtMost(usize, 0, if (trial % 8 == 1) 21000 else 9000);
 		const prior_len = switch (trial % 5) {
 			0 => 0,
 			1 => random.intRangeAtMost(usize, 1, 40),
@@ -283,7 +450,40 @@ test "class tracking and vector extension reproduce the reference matcher" {
 		const data = buf[0 .. prior_len + n];
 		const alphabet = random.intRangeAtMost(u8, 1, 4);
 		const period = random.intRangeAtMost(usize, 1, 300);
-		for (data, 0..) |*v, k| v.* = @intCast((k % period) % alphabet + if (random.intRangeAtMost(u32, 0, 400) == 0) @as(usize, 7) else 0);
+		// Carried answers depend on the byte before each source, on answers
+		// that persist from one position to the next, and on the previous
+		// position's eligibility bound: vary how often a match starts fresh.
+		const rarity = ([_]u32{ 400, 400, 12, 60, 3000 })[trial / 8 % 5];
+		switch (trial / 40) {
+			// Periodic over a small alphabet.
+			0 => for (data, 0..) |*v, k| {
+				v.* = @intCast((k % period) % alphabet + if (random.intRangeAtMost(u32, 0, rarity) == 0) @as(usize, 7) else 0);
+			},
+			// Image rows: a filter byte, then flat stretches that mostly repeat the row above.
+			1 => {
+				const row = random.intRangeAtMost(usize, 5, 700);
+				for (data, 0..) |*v, k| {
+					const above: u8 = if (k >= row) data[k - row] else 0;
+					v.* = if (k % row == 0) random.intRangeAtMost(u8, 0, 4) else if (random.intRangeAtMost(u32, 0, rarity) == 0) random.intRangeAtMost(u8, 0, 2) else above;
+				}
+			},
+			// Unstructured over a small alphabet: nearly every source starts fresh.
+			2 => for (data) |*v| {
+				v.* = random.intRangeAtMost(u8, 0, alphabet);
+			},
+			// Copies of earlier stretches at random distances, with noise.
+			else => {
+				var k: usize = 0;
+				while (k < data.len) {
+					const span = @min(data.len - k, random.intRangeAtMost(usize, 1, 600));
+					const back = random.intRangeAtMost(usize, 1, @max(k, 1));
+					for (data[k..][0..span], 0..) |*v, m| {
+						v.* = if (k == 0 or random.intRangeAtMost(u32, 0, rarity) == 0) random.intRangeAtMost(u8, 0, alphabet) else data[k + m - back];
+					}
+					k += span;
+				}
+			},
+		}
 		if (trial % 3 == 0) @memset(data[data.len / 3 .. data.len / 2], 0);
 		const prior = data[0..prior_len];
 		const raw = data[prior_len..];
@@ -403,32 +603,79 @@ pub fn parse(a: A, edges: Edges, p: Prices) !Parse {
 	// Finite external scales may overflow the derived prices or path costs.
 	for (p.ll) |price| if (!std.math.isFinite(price)) return error.NonFiniteCost;
 	for (p.dist) |price| if (!std.math.isFinite(price)) return error.NonFiniteCost;
-	const costs = try a.alloc(f64, raw.len + 1);
-	@memset(costs, std.math.inf(f64));
-	costs[0] = 0;
 	// The winning edge into each position, split so the relaxation can blend
 	// lanes; a literal is length 1 at distance 0.
 	const back_len = try a.alloc(u16, raw.len + 1);
 	const back_dist = try a.alloc(u16, raw.len + 1);
-	var lp: [259]f64 = @splat(0);
-	for (3..259) |n| lp[n] = p.ll[common.lenCodeTable[n].code] + @as(f64, @floatFromInt(common.lenCodeTable[n].extra));
-	const W = 8;
+	const total: f64 = if (integerPrices(p, raw.len)) |exact|
+		@floatFromInt(try relax(i32, 16, a, edges, &exact.ll, &exact.dist, back_len, back_dist))
+	else
+		try relax(f64, 8, a, edges, &p.ll, &p.dist, back_len, back_dist);
+	const predicted = total + p.ll[common.EOB];
+	if (!std.math.isFinite(predicted)) return error.NonFiniteCost;
+	var ts: std.ArrayList(Token) = .empty;
+	var i = raw.len;
+	while (i != 0) {
+		const length = back_len[i];
+		const distance = back_dist[i];
+		ensure(length > 0 and length <= i);
+		try ts.append(a, if (distance == 0) .{ .lit = raw[i - 1] } else .{ .match = .{ .length = length, .distance = distance } });
+		i -= length;
+	}
+	std.mem.reverse(Token, ts.items);
+	return .{ .tokens = ts.items, .predicted = predicted };
+}
+
+const IntegerPrices = struct { ll: [286]i32, dist: [30]i32 };
+
+/// Small whole-number prices, such as the code lengths every production round
+/// uses, as integers. A path cost is then a sum of whole numbers far below
+/// 2^53, which `f64` adds and compares without rounding: the integer
+/// relaxation takes the same branches and leaves the same back pointers.
+/// Null when a price has a fraction or a path cost could leave `i32`.
+fn integerPrices(p: Prices, raw_len: usize) ?IntegerPrices {
+	const bound = 255;
+	// One token adds at most two prices and eighteen extra bits in magnitude,
+	// and a path has at most one token per byte.
+	if (raw_len >= (1 << 30) / (2 * bound + 18)) return null;
+	var exact: IntegerPrices = undefined;
+	for (p.ll, &exact.ll) |price, *whole| {
+		if (!(@abs(price) <= bound) or price != @trunc(price)) return null;
+		whole.* = @intFromFloat(price);
+	}
+	for (p.dist, &exact.dist) |price, *whole| {
+		if (!(@abs(price) <= bound) or price != @trunc(price)) return null;
+		whole.* = @intFromFloat(price);
+	}
+	return exact;
+}
+
+/// Shortest path over the match graph, `W` lengths at a time. Returns the
+/// cost of reaching the end of the block.
+fn relax(comptime Cost: type, comptime W: usize, a: A, edges: Edges, ll: *const [286]Cost, dist: *const [30]Cost, back_len: []u16, back_dist: []u16) !Cost {
+	const raw = edges.program.raw();
+	const float = Cost == f64;
+	const costs = try a.alloc(Cost, raw.len + 1);
+	@memset(costs, if (float) std.math.inf(f64) else std.math.maxInt(Cost));
+	costs[0] = 0;
+	var lp: [259]Cost = @splat(0);
+	for (3..259) |n| lp[n] = ll[common.lenCodeTable[n].code] + @as(Cost, common.lenCodeTable[n].extra);
 	const lane_offsets: @Vector(W, u16) = std.simd.iota(u16, W);
 	for (raw, 0..) |b, i| {
 		const ci = costs[i];
-		if (!std.math.isFinite(ci)) return error.NonFiniteCost;
-		const lit = ci + p.ll[b];
+		if (float and !std.math.isFinite(ci)) return error.NonFiniteCost;
+		const lit = ci + ll[b];
 		if (lit < costs[i + 1]) {
 			costs[i + 1] = lit;
 			back_len[i + 1] = 1;
 			back_dist[i + 1] = 0;
 		}
-		const Frontier = struct { base: f64, length: u16 };
+		const Frontier = struct { base: Cost, length: u16 };
 		var frontier: [30]Frontier = undefined;
 		var used: usize = 0;
 		for (edges.at(i)) |e| {
 			const dc = common.distCodeTable[e.distance];
-			const base = ci + p.dist[dc.code] + @as(f64, @floatFromInt(dc.extra));
+			const base = ci + dist[dc.code] + @as(Cost, dc.extra);
 			var covered: usize = 2;
 			for (frontier[0..used]) |old| {
 				if (old.base <= base) covered = @max(covered, old.length);
@@ -451,14 +698,14 @@ pub fn parse(a: A, edges: Edges, p: Prices) !Parse {
 			// the strict comparison keeps the scalar loop's first-winner ties.
 			var n: usize = covered + 1;
 			const end: usize = @as(usize, e.length) + 1;
-			const base_v: @Vector(W, f64) = @splat(base);
+			const base_v: @Vector(W, Cost) = @splat(base);
 			const dist_v: @Vector(W, u16) = @splat(e.distance);
 			while (n + W <= end) : (n += W) {
-				const cost_v = base_v + @as(@Vector(W, f64), lp[n..][0..W].*);
-				const cur_v: @Vector(W, f64) = costs[i + n ..][0..W].*;
+				const cost_v = base_v + @as(@Vector(W, Cost), lp[n..][0..W].*);
+				const cur_v: @Vector(W, Cost) = costs[i + n ..][0..W].*;
 				const better = cost_v < cur_v;
 				if (@reduce(.Or, better)) {
-					costs[i + n ..][0..W].* = @select(f64, better, cost_v, cur_v);
+					costs[i + n ..][0..W].* = @select(Cost, better, cost_v, cur_v);
 					const len_v = @as(@Vector(W, u16), @splat(@intCast(n))) + lane_offsets;
 					back_len[i + n ..][0..W].* = @select(u16, better, len_v, back_len[i + n ..][0..W].*);
 					back_dist[i + n ..][0..W].* = @select(u16, better, dist_v, back_dist[i + n ..][0..W].*);
@@ -474,19 +721,7 @@ pub fn parse(a: A, edges: Edges, p: Prices) !Parse {
 			}
 		}
 	}
-	const predicted = costs[raw.len] + p.ll[common.EOB];
-	if (!std.math.isFinite(predicted)) return error.NonFiniteCost;
-	var ts: std.ArrayList(Token) = .empty;
-	var i = raw.len;
-	while (i != 0) {
-		const length = back_len[i];
-		const distance = back_dist[i];
-		ensure(length > 0 and length <= i);
-		try ts.append(a, if (distance == 0) .{ .lit = raw[i - 1] } else .{ .match = .{ .length = length, .distance = distance } });
-		i -= length;
-	}
-	std.mem.reverse(Token, ts.items);
-	return .{ .tokens = ts.items, .predicted = predicted };
+	return costs[raw.len];
 }
 test "match edges preserve nearest longest sources and overlapping copies" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -604,6 +839,25 @@ test "vector relaxation matches the scalar DP on saturated runs" {
 	}
 }
 
+test "integer relaxation is taken only for small whole-number prices" {
+	var whole: Prices = undefined;
+	for (&whole.ll, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast(i % 16)) - 2);
+	for (&whole.dist, 0..) |*v, i| v.* = @floatFromInt(i % 14);
+	const exact = integerPrices(whole, 1 << 20).?;
+	for (whole.ll, exact.ll) |price, value| try std.testing.expectEqual(price, @as(f64, @floatFromInt(value)));
+	for (whole.dist, exact.dist) |price, value| try std.testing.expectEqual(price, @as(f64, @floatFromInt(value)));
+	// Path costs must stay inside i32 for every block length offered.
+	try std.testing.expect(integerPrices(whole, (1 << 30) / (2 * 255 + 18)) == null);
+	for ([_]f64{ 0.5, -0.25, 1e-13, 256, -256, 1e300 }) |odd| {
+		var p = whole;
+		p.ll[17] = odd;
+		try std.testing.expect(integerPrices(p, 1000) == null);
+		p = whole;
+		p.dist[29] = odd;
+		try std.testing.expect(integerPrices(p, 1000) == null);
+	}
+}
+
 test "dominated DP intervals retain scalar updates and floating-point ties" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
@@ -615,7 +869,15 @@ test "dominated DP intervals retain scalar updates and floating-point ties" {
 		var p: Prices = undefined;
 		// Include negative prices, near-equal floats, decreasing distance
 		// prices, and exactly equal costs; these must not reorder ties.
-		const jitter: f64 = if (trial % 3 == 0) 1e-13 else 0.125;
+		// Every third trial has whole-number prices, negative ones among
+		// them, and takes the integer relaxation.
+		const jitter: f64 = ([_]f64{ 1e-13, 0.125, 0 })[trial % 3];
+		try std.testing.expectEqual(trial % 3 == 2, integerPrices(p_probe: {
+			var probe: Prices = undefined;
+			for (&probe.ll, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i64, @intCast((i * 11 + trial) % 19)) - 3)) + jitter * @as(f64, @floatFromInt(i % 4));
+			for (&probe.dist, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i64, @intCast((30 - i + trial * 3) % 15)) - 4)) + jitter * @as(f64, @floatFromInt(i % 3));
+			break :p_probe probe;
+		}, raw.len) != null);
 		for (&p.ll, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i64, @intCast((i * 11 + trial) % 19)) - 3)) + jitter * @as(f64, @floatFromInt(i % 4));
 		for (&p.dist, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i64, @intCast((30 - i + trial * 3) % 15)) - 4)) + jitter * @as(f64, @floatFromInt(i % 3));
 		const expected = try parseReference(a, &raw, es, p);
