@@ -273,6 +273,9 @@ pub const ExploreStats = struct {
 	frontier_limited: usize = 0, frontier_exhausted: usize = 0,
 	/// Largest `BlockSearch.retained` of any one block: a maximum, not a sum.
 	peak_search_bytes: usize = 0,
+	/// Block searches whose extended work ended at `Options.search_memory`
+	/// or on `Options.memory_pressure`.
+	memory_stops: usize = 0,
 	reads: [3]usize = .{ 0, 0, 0 },
 	hits: [3]usize = .{ 0, 0, 0 },
 	confirms: usize = 0,
@@ -2872,6 +2875,8 @@ const BlockSearch = struct {
 	best: usize = 0,
 	feedback_bytes: usize = 0,
 	memory_limit: bool = false,
+	/// `retained()` when extended work first ran.
+	extended_from: ?usize = null,
 
 	/// `run` retires every agenda it starts unless an error interrupts it.
 	fn deinit(self: *BlockSearch) void {
@@ -3203,6 +3208,10 @@ const BlockSearch = struct {
 			// Sticky: the candidate arena never shrinks, so resuming extended work
 			// after a release would only run back into the limit.
 			if (self.options.search_memory) |limit| self.memory_limit = self.memory_limit or bytes > limit;
+			if (self.options.memory_pressure) |pressure| {
+				if (pressure.high.load(.monotonic) and bytes >= (self.extended_from orelse bytes) +| pressure.exempt)
+					self.memory_limit = true;
+			}
 			const live = self.agenda();
 			if (live.primary.empty() and self.best != live.incumbent) {
 				// Finish the new record's own budget before resuming older work.
@@ -3213,6 +3222,7 @@ const BlockSearch = struct {
 				_ = try self.step(work, true);
 			} else if (!live.pending.empty() and !self.memory_limit and
 				(self.options.search_budget == null or live.steps < self.options.search_budget.?)) {
+				if (self.extended_from == null) self.extended_from = bytes;
 				if (try self.step(live.pending.pop(self.feedback_jobs.items).?, false)) {
 					live.steps += 1;
 					self.stats.frontier_steps += 1;
@@ -3231,6 +3241,7 @@ const BlockSearch = struct {
 			self.stats.frontier_states += @max(1, self.states.count());
 			if (self.work_limit) self.stats.frontier_limited += 1
 			else self.stats.frontier_exhausted += 1;
+			if (self.memory_limit) self.stats.memory_stops += 1;
 		}
 	}
 };
@@ -4211,6 +4222,17 @@ test "native encoding metadata survives valid edits and falls back after incompa
 
 pub const SLOW_SEARCH_BUDGET: usize = 64;
 
+/// A caller's signal that the process is short of memory. The caller decides
+/// what "short" means and may share one signal among concurrent calls.
+pub const MemoryPressure = struct {
+	/// True while searches should give memory back.
+	high: std.atomic.Value(bool) = .init(false),
+	/// Extended state a search may add before it obeys the signal. A search
+	/// that has just begun would free nothing by stopping, and the signal it
+	/// sees may be about memory a finished search has since released.
+	exempt: usize = 0,
+};
+
 /// Search policy and optional caller-owned work storage. Neither is global.
 pub const Options = struct {
 	/// Additional work steps per starting point; null runs to exhaustion.
@@ -4219,6 +4241,9 @@ pub const Options = struct {
 	/// before its extended work stops; null is unlimited. Ordinary work still
 	/// completes and may retain somewhat more.
 	search_memory: ?usize = null,
+	/// While the signal is high, a block search past its exemption stops its
+	/// extended work exactly as at `search_memory`. Null is no signal.
+	memory_pressure: ?*const MemoryPressure = null,
 	reparse: bool = true,
 	boundary_search: bool = false,
 	boundary_slack: u32 = (boundary.Options{}).slack,
@@ -4505,6 +4530,32 @@ test "a search memory limit stops extended work, and bounds an unlimited budget"
 	try std.testing.expect(bounded.frontier_limited > 0);
 	try std.testing.expect(bounded.peak_search_bytes > limit);
 	try std.testing.expect(bounded.peak_search_bytes < 2 * extended.peak_search_bytes);
+	try std.testing.expectEqual(1, bounded.memory_stops);
+	try std.testing.expectEqual(0, extended.memory_stops);
+
+	// A raised signal with no exemption refuses extended work like a zero limit.
+	var pressure: MemoryPressure = .{ .high = .init(true) };
+	var pressed: ExploreStats = .{};
+	const shed = try optimizeDeflateBytes(.{ .search_budget = null, .memory_pressure = &pressure, .stats = &pressed }, a, input);
+	try std.testing.expectEqualSlices(u8, unextended, shed);
+	try std.testing.expectEqual(0, pressed.frontier_steps);
+	try std.testing.expectEqual(1, pressed.memory_stops);
+	// An exemption lets the search add that much extended state first, and
+	// an unlimited search then ends on the signal alone.
+	pressure.exempt = (extended.peak_search_bytes - ordinary.peak_search_bytes) / 2;
+	var exempted: ExploreStats = .{};
+	const partial = try optimizeDeflateBytes(.{ .search_budget = null, .memory_pressure = &pressure, .stats = &exempted }, a, input);
+	try std.testing.expect(inflateEql(input, partial));
+	try std.testing.expect(exempted.frontier_steps > 0);
+	try std.testing.expectEqual(1, exempted.memory_stops);
+	try std.testing.expect(exempted.peak_search_bytes < 2 * extended.peak_search_bytes);
+	// A low signal changes nothing.
+	pressure.high.store(false, .monotonic);
+	var calm: ExploreStats = .{};
+	const same = try optimizeDeflateBytes(.{ .search_budget = 64, .memory_pressure = &pressure, .stats = &calm }, a, input);
+	try std.testing.expectEqual(extended.frontier_steps, calm.frontier_steps);
+	try std.testing.expectEqual(0, calm.memory_stops);
+	try std.testing.expect(inflateEql(input, same));
 }
 
 test "unchanged stored blocks preserve padding at their original offset" {

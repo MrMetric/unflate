@@ -5,6 +5,7 @@
 //! mode; without files, stdin and stdout carry a binary stream.
 //!
 //! I/O uses Linux syscalls. The work queue and counters use atomics.
+//! A memory governor (deflmemory.zig) keeps the process inside a budget.
 //! Optimizer invariant failures abort.
 
 const std = @import("std");
@@ -12,6 +13,7 @@ const Args = @import("cli_args.zig").Args;
 const linux = std.os.linux;
 const deflopt = @import("deflopt.zig");
 const containers = @import("containers.zig");
+const memory = @import("deflmemory.zig");
 
 const BAK_SUFFIX = ".unflate-bak";
 const AT_FDCWD = linux.AT.FDCWD;
@@ -105,13 +107,41 @@ const detect = containers.detect;
 fn sniffHead(head: []const u8) bool { return containers.sniff(head) != null; }
 
 var explore_stats_wanted: bool = false;
+/// Started before any optimization and never moved: searches hold its signal.
+var governor: ?memory.Governor = null;
+var memory_stops: std.atomic.Value(usize) = .init(0);
 
 fn optimizeBytes(alloc: std.mem.Allocator, kind: Kind, data: []const u8, source: []const u8) ![]const u8 {
 	var stats: deflopt.ExploreStats = .{};
 	var local = options;
 	local.stream.stats = &stats;
-	defer if (explore_stats_wanted) printExploreStats(source, stats);
+	defer {
+		_ = memory_stops.fetchAdd(stats.memory_stops, .monotonic);
+		if (explore_stats_wanted) printExploreStats(source, stats);
+	}
 	return containers.optimize(alloc, kind, data, local);
+}
+
+fn startGovernor(limit: memory.Limit, jobs: usize) void {
+	governor = memory.Governor.init(limit, jobs);
+	if (governor) |*running| {
+		running.start();
+		options.stream.memory_pressure = &running.signal;
+	}
+}
+
+/// Say when searches were cut short: the output is valid and no larger than
+/// the input, but a rerun with more memory could be smaller.
+fn finish(code: u8) noreturn {
+	if (governor) |*running| running.stop();
+	const stops = memory_stops.load(.monotonic);
+	if (stops != 0) {
+		if (options.stream.search_memory) |limit|
+			fdPrint(2, "memory: {d} block search(es) stopped early (--search-memory {d})\n", .{ stops, limit >> 20 })
+		else if (governor) |running|
+			fdPrint(2, "memory: {d} block search(es) stopped early (--memory budget {d} MiB)\n", .{ stops, running.budget >> 20 });
+	}
+	std.process.exit(code);
 }
 
 fn optimizeError(e: anyerror) []const u8 {
@@ -406,7 +436,9 @@ fn batchWorker(ctx: *BatchCtx) void {
 		const i = ctx.next.fetchAdd(1, .monotonic);
 		if (i >= ctx.targets.len) return;
 		const path = ctx.targets[i];
+		if (governor) |*running| running.admit();
 		const r = processOne(arena.allocator(), path);
+		if (governor) |*running| running.release();
 		report(ctx, path, r);
 		_ = arena.reset(.{ .retain_with_limit = 8 << 20 });
 	}
@@ -477,9 +509,9 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 }
 
 fn printExploreStats(source: []const u8, s: deflopt.ExploreStats) void {
-	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} input={s}\n", .{
+	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} memory_stops={d} input={s}\n", .{
 		s.reads[0], s.reads[1], s.reads[2], s.hits[0], s.hits[1], s.hits[2], s.confirms, s.confirm_gains, s.rounds, s.full_ties,
-		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, source,
+		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, s.memory_stops, source,
 	});
 }
 
@@ -525,11 +557,15 @@ const HELP =
 	\\                    combines with --fast for boundary search without reparsing
 	\\  --boundary-search / --no-boundary-search  enable / disable
 	\\  --god             boundary search and reparse/feedback continuations until exhaustion
-	\\                    memory grows with the work done; bound it with --search-memory
+	\\                    or until memory runs short: its memory grows with the work done
 	\\  --search-budget N extra continuation steps (default: 0; --slow: 64)
 	\\                    0 disables extra exploration; later options override earlier ones
 	\\  --search-memory M stop a block's extra exploration once its search state exceeds
 	\\                    M MiB (default: unlimited); applies per worker thread
+	\\  --memory M        keep the whole process near M MiB: when it is over, or the
+	\\                    system runs short, extra exploration stops with its best
+	\\                    result and new files wait (default: auto, half of the
+	\\                    memory available at start; 0: no limit)
 	\\  --boundary-slack N  bytes a block's codebooks may reach beyond it (default: 16384)
 	\\  --min-dist-codes N  distance codewords every rebuilt tree must carry:
 	\\                    2 (default) complete trees, readable by every decoder
@@ -572,6 +608,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 	var overwrite = false;
 	var verbose = false;
 	var jobs: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+	var memory_limit: memory.Limit = .auto;
 
 	while (args.next()) |arg| {
 		if (args.flag("-r") or args.flag("--recursive")) {
@@ -600,6 +637,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		} else if (option(&args, "--search-memory", "")) |value| {
 			options.stream.search_memory = (std.fmt.parseInt(usize, value, 10) catch
 				usageExit("error: --search-memory expects a non-negative integer (MiB), got {s}", .{value})) *| (1 << 20);
+		} else if (option(&args, "--memory", "")) |value| {
+			memory_limit = if (std.mem.eql(u8, value, "auto")) .auto else limit: {
+				const mebibytes = std.fmt.parseInt(usize, value, 10) catch
+					usageExit("error: --memory expects auto or a non-negative integer (MiB), got {s}", .{value});
+				break :limit if (mebibytes == 0) .unlimited else .{ .bytes = mebibytes *| (1 << 20) };
+			};
 		} else if (args.flag("--boundary-search")) {
 			options.stream.boundary_search = true;
 		} else if (args.flag("--no-boundary-search")) {
@@ -656,7 +699,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			usageExit("error: -i and -o must be used together", .{});
 		if (files.items.len > 0)
 			usageExit("error: positional files cannot be combined with -i/-o", .{});
-		std.process.exit(runPair(alloc, in_path.?, out_path.?, overwrite));
+		startGovernor(memory_limit, 1);
+		finish(runPair(alloc, in_path.?, out_path.?, overwrite));
 	}
 
 	if (files.items.len == 0) {
@@ -664,7 +708,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			fdPrint(1, HELP, .{});
 			std.process.exit(1);
 		}
-		std.process.exit(runFilter(alloc));
+		startGovernor(memory_limit, 1);
+		finish(runFilter(alloc));
 	}
 
 	var targets: std.ArrayList([]const u8) = .empty;
@@ -674,5 +719,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		fdPrint(1, "0 file(s) | 0 optimized (saved 0 B) | 0 already optimal | {d} skipped | 0 error(s)\n", .{sniffed_out});
 		return;
 	}
-	std.process.exit(runBatch(alloc, targets.items, jobs, verbose, sniffed_out));
+	startGovernor(memory_limit, @min(@max(jobs, 1), targets.items.len));
+	finish(runBatch(alloc, targets.items, jobs, verbose, sniffed_out));
 }

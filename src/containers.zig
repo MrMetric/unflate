@@ -45,4 +45,6 @@ pub fn optimize(a: std.mem.Allocator, format: Format, in: []const u8, options: O
 test {
 	std.testing.refAllDecls(@This());
 	std.testing.refAllDecls(@import("deflmeasure.zig"));
+	// The CLI's memory governor has no test root of its own.
+	std.testing.refAllDecls(@import("deflmemory.zig"));
 }
