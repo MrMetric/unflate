@@ -2,12 +2,16 @@
 //!
 //! The kernel rarely refuses an allocation: with overcommit a process that
 //! takes too much is killed, along with whatever it had found. So the budget
-//! is watched, not discovered by failure. A monitor thread samples the
-//! process's resident size and the system's available memory and raises
-//! `signal.high` while either is past its bound. Block searches stop their
-//! extended work on that signal and return their best checked result
+//! is watched, not discovered by failure. The process's resident size and the
+//! system's available memory are sampled, and `signal.high` is raised while
+//! either is past its bound. Block searches stop their extended work on that
+//! signal and return their best checked result
 //! (`deflopt.Options.memory_pressure`); batch workers wait before opening
 //! another file.
+//!
+//! There is no monitor thread: whoever reads the signal takes the sample when
+//! one is due. A thread of its own would cost each run a copy of the
+//! optimizer's thread-local memo tables.
 const std = @import("std");
 const linux = std.os.linux;
 const deflopt = @import("deflopt.zig");
@@ -112,8 +116,8 @@ pub const Governor = struct {
 	signal: deflopt.MemoryPressure = .{},
 	/// Files being worked on.
 	active: std.atomic.Value(usize) = .init(0),
-	stopping: std.atomic.Value(bool) = .init(false),
-	thread: ?std.Thread = null,
+	/// Monotonic nanoseconds before which no new sample is taken.
+	next_sample: std.atomic.Value(u64) = .init(0),
 
 	/// Null when no limit is wanted or the system does not report memory.
 	/// `jobs` sizes the share of the budget below which a search ignores the
@@ -127,6 +131,7 @@ pub const Governor = struct {
 		};
 		var governor: Governor = .{ .budget = budget, .reserve = @min(free, budget) / 8 };
 		governor.signal.exempt = std.math.clamp(budget / (8 * @max(jobs, 1)), 1 << 20, 256 << 20);
+		governor.signal.refresh = refresh;
 		return governor;
 	}
 
@@ -140,23 +145,22 @@ pub const Governor = struct {
 		self.signal.high.store(held > bound or free < self.reserve, .monotonic);
 	}
 
-	fn watch(self: *Governor) void {
-		const pause: linux.timespec = .{ .sec = 0, .nsec = interval_ns };
-		while (!self.stopping.load(.monotonic)) {
-			self.sample();
-			_ = linux.nanosleep(&pause, null);
-		}
+	/// Sample if the last one is older than the interval. Any number of
+	/// threads may call this; one of them takes the sample.
+	pub fn sampleIfDue(self: *Governor) void {
+		var now: linux.timespec = undefined;
+		if (linux.errno(linux.clock_gettime(.MONOTONIC, &now)) != .SUCCESS) return;
+		const ns = @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+		const due = self.next_sample.load(.monotonic);
+		if (ns < due) return;
+		if (self.next_sample.cmpxchgStrong(due, ns + interval_ns, .monotonic, .monotonic) != null) return;
+		self.sample();
 	}
 
-	/// Start sampling in the background. Without a thread there is no signal.
-	pub fn start(self: *Governor) void {
-		self.thread = std.Thread.spawn(.{}, watch, .{self}) catch null;
-	}
-
-	pub fn stop(self: *Governor) void {
-		self.stopping.store(true, .monotonic);
-		if (self.thread) |thread| thread.join();
-		self.thread = null;
+	/// `MemoryPressure.refresh` for a signal that is a governor's.
+	fn refresh(signal: *deflopt.MemoryPressure) void {
+		const self: *Governor = @fieldParentPtr("signal", signal);
+		self.sampleIfDue();
 	}
 
 	/// Wait until a new file may be opened: at once when memory is not short,
@@ -166,7 +170,7 @@ pub const Governor = struct {
 		const pause: linux.timespec = .{ .sec = 0, .nsec = interval_ns };
 		while (true) {
 			const working = self.active.load(.monotonic);
-			if (!self.signal.high.load(.monotonic) or working == 0) {
+			if (!self.signal.isHigh() or working == 0) {
 				if (self.active.cmpxchgWeak(working, working + 1, .monotonic, .monotonic) == null) return;
 				continue;
 			}
@@ -207,4 +211,12 @@ test "the governor signals over budget and admits one file under pressure" {
 	governor.reserve = std.math.maxInt(usize);
 	governor.sample();
 	try std.testing.expect(governor.signal.high.load(.monotonic));
+	// Reading the signal refreshes it when a sample is due, and not before.
+	governor.reserve = 0;
+	governor.signal.refresh = Governor.refresh;
+	try std.testing.expect(!governor.signal.isHigh());
+	governor.reserve = std.math.maxInt(usize);
+	try std.testing.expect(!governor.signal.isHigh());
+	governor.next_sample.store(0, .monotonic);
+	try std.testing.expect(governor.signal.isHigh());
 }

@@ -107,7 +107,7 @@ const detect = containers.detect;
 fn sniffHead(head: []const u8) bool { return containers.sniff(head) != null; }
 
 var explore_stats_wanted: bool = false;
-/// Started before any optimization and never moved: searches hold its signal.
+/// Set before any optimization and never moved: searches hold its signal.
 var governor: ?memory.Governor = null;
 var memory_stops: std.atomic.Value(usize) = .init(0);
 
@@ -124,16 +124,12 @@ fn optimizeBytes(alloc: std.mem.Allocator, kind: Kind, data: []const u8, source:
 
 fn startGovernor(limit: memory.Limit, jobs: usize) void {
 	governor = memory.Governor.init(limit, jobs);
-	if (governor) |*running| {
-		running.start();
-		options.stream.memory_pressure = &running.signal;
-	}
+	if (governor) |*running| options.stream.memory_pressure = &running.signal;
 }
 
 /// Say when searches were cut short: the output is valid and no larger than
 /// the input, but a rerun with more memory could be smaller.
 fn finish(code: u8) noreturn {
-	if (governor) |*running| running.stop();
 	const stops = memory_stops.load(.monotonic);
 	if (stops != 0) {
 		if (options.stream.search_memory) |limit|

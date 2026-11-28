@@ -3209,7 +3209,9 @@ const BlockSearch = struct {
 			// after a release would only run back into the limit.
 			if (self.options.search_memory) |limit| self.memory_limit = self.memory_limit or bytes > limit;
 			if (self.options.memory_pressure) |pressure| {
-				if (pressure.high.load(.monotonic) and bytes >= (self.extended_from orelse bytes) +| pressure.exempt)
+				// The size test comes first: it is free, and a search inside its
+				// exemption then never asks the caller for a reading.
+				if (bytes >= (self.extended_from orelse bytes) +| pressure.exempt and pressure.isHigh())
 					self.memory_limit = true;
 			}
 			const live = self.agenda();
@@ -4231,6 +4233,16 @@ pub const MemoryPressure = struct {
 	/// that has just begun would free nothing by stopping, and the signal it
 	/// sees may be about memory a finished search has since released.
 	exempt: usize = 0,
+	/// Called before each reading so the caller can refresh `high` without a
+	/// thread of its own. A thread would cost every run this program's
+	/// thread-local memo tables (2.8 MB), measured as 4 MB of peak RSS on a
+	/// 21-byte input. Must be cheap and safe to call from several threads.
+	refresh: ?*const fn (*MemoryPressure) void = null,
+
+	pub fn isHigh(self: *MemoryPressure) bool {
+		if (self.refresh) |refresh| refresh(self);
+		return self.high.load(.monotonic);
+	}
 };
 
 /// Search policy and optional caller-owned work storage. Neither is global.
@@ -4243,7 +4255,7 @@ pub const Options = struct {
 	search_memory: ?usize = null,
 	/// While the signal is high, a block search past its exemption stops its
 	/// extended work exactly as at `search_memory`. Null is no signal.
-	memory_pressure: ?*const MemoryPressure = null,
+	memory_pressure: ?*MemoryPressure = null,
 	reparse: bool = true,
 	boundary_search: bool = false,
 	boundary_slack: u32 = (boundary.Options{}).slack,
