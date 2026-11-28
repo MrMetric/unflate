@@ -103,6 +103,14 @@ pub const Graph = struct {
 	offsets: []const u32,
 	items: []const Edge,
 	cut_positions: usize,
+	/// Per position, when the builder recorded them: the distance symbols
+	/// with an edge, and those whose edge is as long as the position allows.
+	/// A position's edges ascend by distance symbol, one per symbol, so the
+	/// edge of a symbol is found by counting the present symbols below it.
+	/// Empty when not recorded.
+	classes: []const Classes = &.{},
+
+	pub const Classes = extern struct { present: u32, full: u32 };
 
 	pub fn at(g: Graph, pos: usize) []const Edge {
 		return g.items[g.offsets[pos]..g.offsets[pos + 1]];

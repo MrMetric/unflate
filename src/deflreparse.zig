@@ -164,10 +164,11 @@ pub fn candidatesOwned(program: ir.Program) !Edges {
 pub fn freeOwned(edges: Edges) void {
 	std.heap.page_allocator.free(edges.offsets);
 	std.heap.page_allocator.free(edges.items);
+	std.heap.page_allocator.free(edges.classes);
 }
 
 pub fn ownedBytes(edges: Edges) usize {
-	return edges.offsets.len * @sizeOf(u32) + edges.items.len * @sizeOf(Edge);
+	return edges.offsets.len * @sizeOf(u32) + edges.items.len * @sizeOf(Edge) + edges.classes.len * @sizeOf(Edges.Classes);
 }
 
 fn classEnd(class: usize) usize {
@@ -337,6 +338,9 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 	var index = try PrefixIndex.build(sa, program);
 	const offsets = try a.alloc(u32, raw.len + 1);
 	errdefer if (owned) a.free(offsets);
+	const classes = try a.alloc(Edges.Classes, raw.len);
+	errdefer if (owned) a.free(classes);
+	@memset(classes, .{ .present = 0, .full = 0 });
 	var items: std.ArrayList(Edge) = .empty;
 	defer items.deinit(std.heap.page_allocator);
 	var cut: usize = 0;
@@ -359,7 +363,10 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 		for (best, 0..) |edge, class| {
 			if (edge.length == 0) continue;
 			try items.append(std.heap.page_allocator, edge);
-			if (edge.length >= 4) carry.classes |= @as(u32, 1) << @intCast(class);
+			const bit = @as(u32, 1) << @intCast(class);
+			if (edge.length >= 4) carry.classes |= bit;
+			classes[pos].present |= bit;
+			if (edge.length == limit) classes[pos].full |= bit;
 		}
 		carry.best = best;
 		carry.limit = limit;
@@ -368,7 +375,7 @@ fn build(a: A, program: ir.Program, owned: bool) !Edges {
 	// At most thirty edges per position and a 32-bit position count.
 	offsets[raw.len] = @intCast(items.items.len);
 	const edges = if (owned) try items.toOwnedSlice(std.heap.page_allocator) else try a.dupe(Edge, items.items);
-	return .{ .program = program, .offsets = offsets, .items = edges, .cut_positions = cut };
+	return .{ .program = program, .offsets = offsets, .items = edges, .cut_positions = cut, .classes = classes };
 }
 
 /// The previous production matcher, retained as the differential oracle: a
@@ -660,7 +667,86 @@ fn relax(comptime Cost: type, comptime W: usize, a: A, edges: Edges, ll: *const 
 	costs[0] = 0;
 	var lp: [259]Cost = @splat(0);
 	for (3..259) |n| lp[n] = ll[common.lenCodeTable[n].code] + @as(Cost, common.lenCodeTable[n].extra);
-	const lane_offsets: @Vector(W, u16) = std.simd.iota(u16, W);
+	const Frontier = struct { base: Cost, length: u16 };
+	// The edges of one position that are not dominated so far.
+	const Position = struct {
+		costs: []Cost,
+		back_len: []u16,
+		back_dist: []u16,
+		lp: *const [259]Cost,
+		i: usize,
+		frontier: [30]Frontier = undefined,
+		used: usize = 0,
+
+		inline fn offer(self: *@This(), base: Cost, e: Edge) void {
+			var covered: usize = 2;
+			for (self.frontier[0..self.used]) |old| {
+				if (old.base <= base) covered = @max(covered, old.length);
+			}
+			// Sources are visited in the original nearest-first tie order.
+			// IEEE addition is monotone: old.base <= base also implies
+			// old.base + lp[n] <= base + lp[n]. The earlier source already
+			// offered this whole prefix; a tie must continue to retain it.
+			if (covered >= e.length) return;
+			var keep: usize = 0;
+			for (self.frontier[0..self.used]) |old| {
+				if (base <= old.base and e.length >= old.length) continue;
+				self.frontier[keep] = old;
+				keep += 1;
+			}
+			ensure(keep < self.frontier.len);
+			self.frontier[keep] = .{ .base = base, .length = e.length };
+			self.used = keep + 1;
+			// Each length relaxes its own target, so lanes are independent and
+			// the strict comparison keeps the scalar loop's first-winner ties.
+			const i = self.i;
+			var n: usize = covered + 1;
+			const end: usize = @as(usize, e.length) + 1;
+			const lane_offsets: @Vector(W, u16) = std.simd.iota(u16, W);
+			const base_v: @Vector(W, Cost) = @splat(base);
+			const dist_v: @Vector(W, u16) = @splat(e.distance);
+			while (n + W <= end) : (n += W) {
+				const cost_v = base_v + @as(@Vector(W, Cost), self.lp[n..][0..W].*);
+				const cur_v: @Vector(W, Cost) = self.costs[i + n ..][0..W].*;
+				const better = cost_v < cur_v;
+				if (@reduce(.Or, better)) {
+					self.costs[i + n ..][0..W].* = @select(Cost, better, cost_v, cur_v);
+					const len_v = @as(@Vector(W, u16), @splat(@intCast(n))) + lane_offsets;
+					self.back_len[i + n ..][0..W].* = @select(u16, better, len_v, self.back_len[i + n ..][0..W].*);
+					self.back_dist[i + n ..][0..W].* = @select(u16, better, dist_v, self.back_dist[i + n ..][0..W].*);
+				}
+			}
+			while (n < end) : (n += 1) {
+				const cost = base + self.lp[n];
+				if (cost < self.costs[i + n]) {
+					self.costs[i + n] = cost;
+					self.back_len[i + n] = @intCast(n);
+					self.back_dist[i + n] = e.distance;
+				}
+			}
+		}
+	};
+	// With whole-number costs, an edge that is as long as its position allows
+	// settles most of the others without looking at them. Among such "full"
+	// edges take the cheapest distance symbol, the nearest on a tie. Every
+	// other edge here is no longer than it, so an edge that costs more can
+	// never hold a target against it, and one that costs the same and comes
+	// later never wins the tie. What can still matter is that edge and the
+	// shorter ones that cost less, or cost the same and come first:
+	// `matters[c]` holds their symbols for a cheapest full symbol `c`.
+	const summarized = !float and edges.classes.len != 0;
+	var price: [30]Cost = undefined;
+	var matters: [30]u32 = @splat(0);
+	if (summarized) {
+		for (&price, 0..) |*value, class| value.* = dist[class] + @as(Cost, common.DIST_EXTRA[class]);
+		for (&matters, 0..) |*mask, class| {
+			for (price, 0..) |other, c| {
+				if (other < price[class] or (other == price[class] and c < class)) mask.* |= @as(u32, 1) << @intCast(c);
+			}
+		}
+	}
+	var seen_full: u32 = 0;
+	var cheapest: u5 = 0;
 	for (raw, 0..) |b, i| {
 		const ci = costs[i];
 		if (float and !std.math.isFinite(ci)) return error.NonFiniteCost;
@@ -670,55 +756,35 @@ fn relax(comptime Cost: type, comptime W: usize, a: A, edges: Edges, ll: *const 
 			back_len[i + 1] = 1;
 			back_dist[i + 1] = 0;
 		}
-		const Frontier = struct { base: Cost, length: u16 };
-		var frontier: [30]Frontier = undefined;
-		var used: usize = 0;
-		for (edges.at(i)) |e| {
-			const dc = common.distCodeTable[e.distance];
-			const base = ci + dist[dc.code] + @as(Cost, dc.extra);
-			var covered: usize = 2;
-			for (frontier[0..used]) |old| {
-				if (old.base <= base) covered = @max(covered, old.length);
+		var position: Position = .{ .costs = costs, .back_len = back_len, .back_dist = back_dist, .lp = &lp, .i = i };
+		const classes: Edges.Classes = if (summarized) edges.classes[i] else .{ .present = 0, .full = 0 };
+		if (classes.full == 0) {
+			for (edges.at(i)) |e| {
+				const dc = common.distCodeTable[e.distance];
+				position.offer(ci + dist[dc.code] + @as(Cost, dc.extra), e);
 			}
-			// Sources are visited in the original nearest-first tie order.
-			// IEEE addition is monotone: old.base <= base also implies
-			// old.base + lp[n] <= base + lp[n]. The earlier source already
-			// offered this whole prefix; a tie must continue to retain it.
-			if (covered >= e.length) continue;
-			var keep: usize = 0;
-			for (frontier[0..used]) |old| {
-				if (base <= old.base and e.length >= old.length) continue;
-				frontier[keep] = old;
-				keep += 1;
+			continue;
+		}
+		if (classes.full != seen_full) {
+			// Runs of positions share their full symbols.
+			seen_full = classes.full;
+			var rest = classes.full;
+			cheapest = @intCast(@ctz(rest));
+			while (rest != 0) : (rest &= rest - 1) {
+				const class: u5 = @intCast(@ctz(rest));
+				if (price[class] < price[cheapest]) cheapest = class;
 			}
-			ensure(keep < frontier.len);
-			frontier[keep] = .{ .base = base, .length = e.length };
-			used = keep + 1;
-			// Each length relaxes its own target, so lanes are independent and
-			// the strict comparison keeps the scalar loop's first-winner ties.
-			var n: usize = covered + 1;
-			const end: usize = @as(usize, e.length) + 1;
-			const base_v: @Vector(W, Cost) = @splat(base);
-			const dist_v: @Vector(W, u16) = @splat(e.distance);
-			while (n + W <= end) : (n += W) {
-				const cost_v = base_v + @as(@Vector(W, Cost), lp[n..][0..W].*);
-				const cur_v: @Vector(W, Cost) = costs[i + n ..][0..W].*;
-				const better = cost_v < cur_v;
-				if (@reduce(.Or, better)) {
-					costs[i + n ..][0..W].* = @select(Cost, better, cost_v, cur_v);
-					const len_v = @as(@Vector(W, u16), @splat(@intCast(n))) + lane_offsets;
-					back_len[i + n ..][0..W].* = @select(u16, better, len_v, back_len[i + n ..][0..W].*);
-					back_dist[i + n ..][0..W].* = @select(u16, better, dist_v, back_dist[i + n ..][0..W].*);
-				}
-			}
-			while (n < end) : (n += 1) {
-				const cost = base + lp[n];
-				if (cost < costs[i + n]) {
-					costs[i + n] = cost;
-					back_len[i + n] = @intCast(n);
-					back_dist[i + n] = e.distance;
-				}
-			}
+		}
+		const first = edges.offsets[i];
+		// No full symbol is among them: none costs less than the cheapest,
+		// and the cheapest is the first at its cost.
+		std.debug.assert(classes.full & matters[cheapest] == 0);
+		var todo = (classes.present & matters[cheapest]) | (@as(u32, 1) << cheapest);
+		while (todo != 0) : (todo &= todo - 1) {
+			const class: u5 = @intCast(@ctz(todo));
+			const e = edges.items[first + @popCount(classes.present & ((@as(u32, 1) << class) - 1))];
+			std.debug.assert(common.distCodeTable[e.distance].code == class);
+			position.offer(ci + price[class], e);
 		}
 	}
 	return costs[raw.len];
@@ -837,6 +903,143 @@ test "vector relaxation matches the scalar DP on saturated runs" {
 		try std.testing.expectEqual(expected.predicted, actual.predicted);
 		try std.testing.expectEqualDeep(expected.tokens, actual.tokens);
 	}
+}
+
+test "integer relaxation matches the scalar DP across data shapes and prices" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	var prng = std.Random.DefaultPrng.init(0x7072756e65);
+	const random = prng.random();
+	var raw: [6000]u8 = undefined;
+	for (0..96) |trial| {
+		_ = arena.reset(.retain_capacity);
+		const a = arena.allocator();
+		const n = random.intRangeAtMost(usize, 600, raw.len);
+		const data = raw[0..n];
+		// Long matches that persist from one position to the next are where
+		// the previous position's offers decide most of this one's.
+		switch (trial % 4) {
+			0 => {
+				const row = random.intRangeAtMost(usize, 3, 400);
+				for (data, 0..) |*v, k| {
+					const above: u8 = if (k >= row) data[k - row] else 0;
+					v.* = if (k % row == 0) random.intRangeAtMost(u8, 0, 3) else if (random.intRangeAtMost(u32, 0, 40) == 0) random.intRangeAtMost(u8, 0, 2) else above;
+				}
+			},
+			1 => for (data, 0..) |*v, k| {
+				v.* = @intCast((k / random.intRangeAtMost(usize, 1, 300)) % 3);
+			},
+			2 => {
+				const period = random.intRangeAtMost(usize, 1, 90);
+				for (data, 0..) |*v, k| v.* = @intCast((k % period) % 5 + if (random.intRangeAtMost(u32, 0, 200) == 0) @as(usize, 9) else 0);
+			},
+			else => for (data) |*v| {
+				v.* = random.intRangeAtMost(u8, 0, 2);
+			},
+		}
+		const es = try candidates(a, data);
+		var p: Prices = undefined;
+		// Code-length-like, flat, wide with negatives, and long lengths cheap.
+		const kind = trial / 4 % 4;
+		for (&p.ll, 0..) |*v, sym| v.* = @floatFromInt(switch (kind) {
+			0 => random.intRangeAtMost(i32, 1, 15),
+			1 => 8,
+			2 => random.intRangeAtMost(i32, -20, 60),
+			else => if (sym > 270) random.intRangeAtMost(i32, 1, 3) else random.intRangeAtMost(i32, 6, 15),
+		});
+		for (&p.dist) |*v| v.* = @floatFromInt(switch (kind) {
+			0 => random.intRangeAtMost(i32, 1, 15),
+			1 => 5,
+			2 => random.intRangeAtMost(i32, -10, 40),
+			else => random.intRangeAtMost(i32, 1, 9),
+		});
+		try std.testing.expect(integerPrices(p, data.len) != null);
+		const expected = try parseReference(a, data, es, p);
+		const actual = try parse(a, es, p);
+		try std.testing.expectEqual(expected.predicted, actual.predicted);
+		try std.testing.expectEqualDeep(expected.tokens, actual.tokens);
+	}
+}
+
+test "integer relaxation matches the scalar DP on arbitrary graphs, with and without class masks" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	var prng = std.Random.DefaultPrng.init(0x6772617068);
+	const random = prng.random();
+	for (0..300) |trial| {
+		_ = arena.reset(.retain_capacity);
+		const a = arena.allocator();
+		// The DP reads only the graph, so edges need not be real matches.
+		// Unlike the matcher's graphs these put full edges next to positions
+		// with none and give any symbol any length; symbols still ascend, one
+		// edge each, which is what the class masks describe.
+		const raw = try a.alloc(u8, random.intRangeAtMost(usize, 40, 700));
+		random.bytes(raw);
+		const offsets = try a.alloc(u32, raw.len + 1);
+		const classes = try a.alloc(Edges.Classes, raw.len);
+		@memset(classes, .{ .present = 0, .full = 0 });
+		var items: std.ArrayList(Edge) = .empty;
+		const density = random.intRangeAtMost(u32, 0, 6);
+		const fullness = random.intRangeAtMost(u32, 0, 3);
+		for (0..raw.len) |i| {
+			offsets[i] = @intCast(items.items.len);
+			const limit = @min(@as(usize, common.MAX_MATCH_LENGTH), raw.len - i);
+			if (limit < 3 or random.intRangeAtMost(u32, 0, density) == 0) continue;
+			for (0..30) |class| {
+				const low: usize = common.DIST_BASE[class];
+				if (low > i or random.intRangeAtMost(u32, 0, 3) != 0) continue;
+				const length = if (random.intRangeAtMost(u32, 0, fullness) == 0) limit else random.intRangeAtMost(usize, 3, limit);
+				try items.append(a, .{ .distance = @intCast(random.intRangeAtMost(usize, low, @min(i, classEnd(class)))), .length = @intCast(length) });
+				classes[i].present |= @as(u32, 1) << @intCast(class);
+				if (length == limit) classes[i].full |= @as(u32, 1) << @intCast(class);
+			}
+		}
+		offsets[raw.len] = @intCast(items.items.len);
+		const program = try ir.Program.init(a, raw, &.{});
+		var p: Prices = undefined;
+		// Few distinct prices make ties between symbols common.
+		const spread = ([_]i32{ 0, 1, 15, 60 })[trial % 4];
+		for (&p.ll) |*v| v.* = @floatFromInt(random.intRangeAtMost(i32, if (trial % 8 >= 4) -spread else 1, spread + 1));
+		for (&p.dist) |*v| v.* = @floatFromInt(random.intRangeAtMost(i32, if (trial % 8 >= 4) -spread else 1, spread + 1));
+		try std.testing.expect(integerPrices(p, raw.len) != null);
+		const plain: Edges = .{ .program = program, .offsets = offsets, .items = items.items, .cut_positions = 0 };
+		var masked = plain;
+		masked.classes = classes;
+		const expected = try parseReference(a, raw, plain, p);
+		for ([_]Edges{ plain, masked }) |es| {
+			const actual = try parse(a, es, p);
+			try std.testing.expectEqual(expected.predicted, actual.predicted);
+			try std.testing.expectEqualDeep(expected.tokens, actual.tokens);
+		}
+	}
+}
+
+test "the matcher's class masks describe its edges" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var raw: [5000]u8 = undefined;
+	for (&raw, 0..) |*v, k| v.* = @intCast((k % 97) % 5 + if (k % 211 == 0) @as(usize, 3) else 0);
+	const es = try candidates(a, &raw);
+	try std.testing.expectEqual(raw.len, es.classes.len);
+	var full: usize = 0;
+	for (es.classes, 0..) |classes, pos| {
+		const limit = @min(@as(usize, common.MAX_MATCH_LENGTH), raw.len - pos);
+		var present: u32 = 0;
+		var filled: u32 = 0;
+		var previous: usize = 0;
+		for (es.at(pos), 0..) |e, at| {
+			const class = common.distCodeTable[e.distance].code;
+			try std.testing.expect(at == 0 or class > previous);
+			previous = class;
+			present |= @as(u32, 1) << @intCast(class);
+			if (e.length == limit) filled |= @as(u32, 1) << @intCast(class);
+		}
+		try std.testing.expectEqual(present, classes.present);
+		try std.testing.expectEqual(filled, classes.full);
+		full += @popCount(filled);
+	}
+	try std.testing.expect(full > 1000);
 }
 
 test "integer relaxation is taken only for small whole-number prices" {
