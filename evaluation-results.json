@@ -7,7 +7,7 @@
 	"tools": {
 		"ect": "Version 0.9.5 compiled on Oct 11 2026",
 		"gzip": "gzip 1.15",
-		"unflate": "unflate unknown (dirty)",
+		"unflate": "unflate 204597ed2b85c4c9c5bdfbc681843542efb74b6d (clean)",
 		"zopfli": "1.0.3 (Arch package 1.0.3-5)",
 		"defluff": "defluff 0.3.2",
 		"deflopt": "DeflOpt V2.07",
@@ -119,7 +119,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51828,
-			"seconds": 0.3245518209878355
+			"seconds": 0.31597547396086156
 		},
 		"canterbury/alice29.txt/gzip9-fast": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -128,14 +128,14 @@
 				"--fast"
 			],
 			"bytes": 54166,
-			"seconds": 0.03781837993301451
+			"seconds": 0.04268915788270533
 		},
 		"canterbury/alice29.txt/zopfli1-unflate": {
 			"input": "canterbury/alice29.txt/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51575,
-			"seconds": 0.4120080270804465
+			"seconds": 0.3805056130513549
 		},
 		"canterbury/alice29.txt/zopfli1-fast": {
 			"input": "canterbury/alice29.txt/zopfli1",
@@ -144,14 +144,14 @@
 				"--fast"
 			],
 			"bytes": 51789,
-			"seconds": 0.07687745313160121
+			"seconds": 0.0797957160975784
 		},
 		"canterbury/alice29.txt/ect1-unflate": {
 			"input": "canterbury/alice29.txt/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51828,
-			"seconds": 0.3296237108297646
+			"seconds": 0.3165805540047586
 		},
 		"canterbury/alice29.txt/ect1-fast": {
 			"input": "canterbury/alice29.txt/ect1",
@@ -160,14 +160,14 @@
 				"--fast"
 			],
 			"bytes": 54166,
-			"seconds": 0.03638667706400156
+			"seconds": 0.04068187694065273
 		},
 		"canterbury/alice29.txt/ect2-unflate": {
 			"input": "canterbury/alice29.txt/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51572,
-			"seconds": 0.49840808915905654
+			"seconds": 0.4498536391183734
 		},
 		"canterbury/alice29.txt/ect2-fast": {
 			"input": "canterbury/alice29.txt/ect2",
@@ -176,14 +176,14 @@
 				"--fast"
 			],
 			"bytes": 52850,
-			"seconds": 0.07121423212811351
+			"seconds": 0.0763722371775657
 		},
 		"canterbury/alice29.txt/ect3-unflate": {
 			"input": "canterbury/alice29.txt/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51569,
-			"seconds": 0.5320309109520167
+			"seconds": 0.4954625859390944
 		},
 		"canterbury/alice29.txt/ect3-fast": {
 			"input": "canterbury/alice29.txt/ect3",
@@ -192,14 +192,14 @@
 				"--fast"
 			],
 			"bytes": 52231,
-			"seconds": 0.08608826319687068
+			"seconds": 0.09542564605362713
 		},
 		"canterbury/alice29.txt/ect4-unflate": {
 			"input": "canterbury/alice29.txt/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51552,
-			"seconds": 0.44190371106378734
+			"seconds": 0.41912332084029913
 		},
 		"canterbury/alice29.txt/ect4-fast": {
 			"input": "canterbury/alice29.txt/ect4",
@@ -208,7 +208,7 @@
 				"--fast"
 			],
 			"bytes": 51779,
-			"seconds": 0.08817878691479564
+			"seconds": 0.0969850760884583
 		},
 		"canterbury/asyoulik.txt/gzip9": {
 			"input": "canterbury/asyoulik.txt",
@@ -277,7 +277,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46716,
-			"seconds": 0.38343174499459565
+			"seconds": 0.3674033530987799
 		},
 		"canterbury/asyoulik.txt/gzip9-fast": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -286,14 +286,14 @@
 				"--fast"
 			],
 			"bytes": 48774,
-			"seconds": 0.04126199916936457
+			"seconds": 0.0448327970225364
 		},
 		"canterbury/asyoulik.txt/zopfli1-unflate": {
 			"input": "canterbury/asyoulik.txt/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46426,
-			"seconds": 0.5190966341178864
+			"seconds": 0.4956303487997502
 		},
 		"canterbury/asyoulik.txt/zopfli1-fast": {
 			"input": "canterbury/asyoulik.txt/zopfli1",
@@ -302,14 +302,14 @@
 				"--fast"
 			],
 			"bytes": 46518,
-			"seconds": 0.0936071090400219
+			"seconds": 0.09729598485864699
 		},
 		"canterbury/asyoulik.txt/ect1-unflate": {
 			"input": "canterbury/asyoulik.txt/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46716,
-			"seconds": 0.3764006409328431
+			"seconds": 0.3713069539517164
 		},
 		"canterbury/asyoulik.txt/ect1-fast": {
 			"input": "canterbury/asyoulik.txt/ect1",
@@ -318,14 +318,14 @@
 				"--fast"
 			],
 			"bytes": 48774,
-			"seconds": 0.039655754109844565
+			"seconds": 0.04291713796555996
 		},
 		"canterbury/asyoulik.txt/ect2-unflate": {
 			"input": "canterbury/asyoulik.txt/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46357,
-			"seconds": 0.5728692880365998
+			"seconds": 0.5573013350367546
 		},
 		"canterbury/asyoulik.txt/ect2-fast": {
 			"input": "canterbury/asyoulik.txt/ect2",
@@ -334,14 +334,14 @@
 				"--fast"
 			],
 			"bytes": 47023,
-			"seconds": 0.10760701913386583
+			"seconds": 0.12423791480250657
 		},
 		"canterbury/asyoulik.txt/ect3-unflate": {
 			"input": "canterbury/asyoulik.txt/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46450,
-			"seconds": 0.6453749821521342
+			"seconds": 0.716504389885813
 		},
 		"canterbury/asyoulik.txt/ect3-fast": {
 			"input": "canterbury/asyoulik.txt/ect3",
@@ -350,14 +350,14 @@
 				"--fast"
 			],
 			"bytes": 47177,
-			"seconds": 0.09869237104430795
+			"seconds": 0.11073345597833395
 		},
 		"canterbury/asyoulik.txt/ect4-unflate": {
 			"input": "canterbury/asyoulik.txt/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46338,
-			"seconds": 0.5328527819365263
+			"seconds": 0.5200234481599182
 		},
 		"canterbury/asyoulik.txt/ect4-fast": {
 			"input": "canterbury/asyoulik.txt/ect4",
@@ -366,7 +366,7 @@
 				"--fast"
 			],
 			"bytes": 46567,
-			"seconds": 0.1289336432237178
+			"seconds": 0.1442314439918846
 		},
 		"canterbury/cp.html/gzip9": {
 			"input": "canterbury/cp.html",
@@ -435,7 +435,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7718,
-			"seconds": 0.20855511398985982
+			"seconds": 0.19656198099255562
 		},
 		"canterbury/cp.html/gzip9-fast": {
 			"input": "canterbury/cp.html/gzip9",
@@ -444,14 +444,14 @@
 				"--fast"
 			],
 			"bytes": 7923,
-			"seconds": 0.05637135007418692
+			"seconds": 0.061682727886363864
 		},
 		"canterbury/cp.html/zopfli1-unflate": {
 			"input": "canterbury/cp.html/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7710,
-			"seconds": 0.1013580949511379
+			"seconds": 0.08714103582315147
 		},
 		"canterbury/cp.html/zopfli1-fast": {
 			"input": "canterbury/cp.html/zopfli1",
@@ -460,14 +460,14 @@
 				"--fast"
 			],
 			"bytes": 7720,
-			"seconds": 0.04171298909932375
+			"seconds": 0.04621668020263314
 		},
 		"canterbury/cp.html/ect1-unflate": {
 			"input": "canterbury/cp.html/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7718,
-			"seconds": 0.19788201106712222
+			"seconds": 0.1928716511465609
 		},
 		"canterbury/cp.html/ect1-fast": {
 			"input": "canterbury/cp.html/ect1",
@@ -476,14 +476,14 @@
 				"--fast"
 			],
 			"bytes": 7923,
-			"seconds": 0.05750208208337426
+			"seconds": 0.0617036169860512
 		},
 		"canterbury/cp.html/ect2-unflate": {
 			"input": "canterbury/cp.html/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7718,
-			"seconds": 0.2000026439782232
+			"seconds": 0.1942268731072545
 		},
 		"canterbury/cp.html/ect2-fast": {
 			"input": "canterbury/cp.html/ect2",
@@ -492,14 +492,14 @@
 				"--fast"
 			],
 			"bytes": 7923,
-			"seconds": 0.05820609396323562
+			"seconds": 0.05988077796064317
 		},
 		"canterbury/cp.html/ect3-unflate": {
 			"input": "canterbury/cp.html/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7718,
-			"seconds": 0.20582151808775961
+			"seconds": 0.20857279212214053
 		},
 		"canterbury/cp.html/ect3-fast": {
 			"input": "canterbury/cp.html/ect3",
@@ -508,14 +508,14 @@
 				"--fast"
 			],
 			"bytes": 7923,
-			"seconds": 0.05715428199619055
+			"seconds": 0.06176851782947779
 		},
 		"canterbury/cp.html/ect4-unflate": {
 			"input": "canterbury/cp.html/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7708,
-			"seconds": 0.1022459571249783
+			"seconds": 0.08698962791822851
 		},
 		"canterbury/cp.html/ect4-fast": {
 			"input": "canterbury/cp.html/ect4",
@@ -524,7 +524,7 @@
 				"--fast"
 			],
 			"bytes": 7722,
-			"seconds": 0.03248042892664671
+			"seconds": 0.036744289100170135
 		},
 		"canterbury/fields.c/gzip9": {
 			"input": "canterbury/fields.c",
@@ -593,7 +593,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3033,
-			"seconds": 0.08292421489022672
+			"seconds": 0.07004306488670409
 		},
 		"canterbury/fields.c/gzip9-fast": {
 			"input": "canterbury/fields.c/gzip9",
@@ -602,14 +602,14 @@
 				"--fast"
 			],
 			"bytes": 3117,
-			"seconds": 0.025451363064348698
+			"seconds": 0.026533700060099363
 		},
 		"canterbury/fields.c/zopfli1-unflate": {
 			"input": "canterbury/fields.c/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3015,
-			"seconds": 0.18112757499329746
+			"seconds": 0.1806711838580668
 		},
 		"canterbury/fields.c/zopfli1-fast": {
 			"input": "canterbury/fields.c/zopfli1",
@@ -618,14 +618,14 @@
 				"--fast"
 			],
 			"bytes": 3018,
-			"seconds": 0.033070280915126204
+			"seconds": 0.03418383817188442
 		},
 		"canterbury/fields.c/ect1-unflate": {
 			"input": "canterbury/fields.c/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3033,
-			"seconds": 0.07928737811744213
+			"seconds": 0.07267467910423875
 		},
 		"canterbury/fields.c/ect1-fast": {
 			"input": "canterbury/fields.c/ect1",
@@ -634,14 +634,14 @@
 				"--fast"
 			],
 			"bytes": 3117,
-			"seconds": 0.024899152107536793
+			"seconds": 0.025602039182558656
 		},
 		"canterbury/fields.c/ect2-unflate": {
 			"input": "canterbury/fields.c/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3033,
-			"seconds": 0.08143204310908914
+			"seconds": 0.07386754802428186
 		},
 		"canterbury/fields.c/ect2-fast": {
 			"input": "canterbury/fields.c/ect2",
@@ -650,14 +650,14 @@
 				"--fast"
 			],
 			"bytes": 3117,
-			"seconds": 0.024447711883112788
+			"seconds": 0.025417817989364266
 		},
 		"canterbury/fields.c/ect3-unflate": {
 			"input": "canterbury/fields.c/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3033,
-			"seconds": 0.08148099388927221
+			"seconds": 0.07517457893118262
 		},
 		"canterbury/fields.c/ect3-fast": {
 			"input": "canterbury/fields.c/ect3",
@@ -666,14 +666,14 @@
 				"--fast"
 			],
 			"bytes": 3117,
-			"seconds": 0.025397393852472305
+			"seconds": 0.025621039094403386
 		},
 		"canterbury/fields.c/ect4-unflate": {
 			"input": "canterbury/fields.c/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3017,
-			"seconds": 0.14891586615704
+			"seconds": 0.1585718640126288
 		},
 		"canterbury/fields.c/ect4-fast": {
 			"input": "canterbury/fields.c/ect4",
@@ -682,7 +682,7 @@
 				"--fast"
 			],
 			"bytes": 3026,
-			"seconds": 0.03553691506385803
+			"seconds": 0.03831515903584659
 		},
 		"canterbury/grammar.lsp/gzip9": {
 			"input": "canterbury/grammar.lsp",
@@ -751,7 +751,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1198,
-			"seconds": 0.10709711699746549
+			"seconds": 0.10892630601301789
 		},
 		"canterbury/grammar.lsp/gzip9-fast": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -760,14 +760,14 @@
 				"--fast"
 			],
 			"bytes": 1221,
-			"seconds": 0.02780920988880098
+			"seconds": 0.030912020010873675
 		},
 		"canterbury/grammar.lsp/zopfli1-unflate": {
 			"input": "canterbury/grammar.lsp/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1193,
-			"seconds": 0.12116371700540185
+			"seconds": 0.11510641500353813
 		},
 		"canterbury/grammar.lsp/zopfli1-fast": {
 			"input": "canterbury/grammar.lsp/zopfli1",
@@ -776,14 +776,14 @@
 				"--fast"
 			],
 			"bytes": 1199,
-			"seconds": 0.02423798106610775
+			"seconds": 0.025707438122481108
 		},
 		"canterbury/grammar.lsp/ect1-unflate": {
 			"input": "canterbury/grammar.lsp/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1198,
-			"seconds": 0.10491212410852313
+			"seconds": 0.10415204684250057
 		},
 		"canterbury/grammar.lsp/ect1-fast": {
 			"input": "canterbury/grammar.lsp/ect1",
@@ -792,14 +792,14 @@
 				"--fast"
 			],
 			"bytes": 1221,
-			"seconds": 0.028368450002744794
+			"seconds": 0.029612808022648096
 		},
 		"canterbury/grammar.lsp/ect2-unflate": {
 			"input": "canterbury/grammar.lsp/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1198,
-			"seconds": 0.10566092492081225
+			"seconds": 0.10460785706527531
 		},
 		"canterbury/grammar.lsp/ect2-fast": {
 			"input": "canterbury/grammar.lsp/ect2",
@@ -808,14 +808,14 @@
 				"--fast"
 			],
 			"bytes": 1221,
-			"seconds": 0.028617060976102948
+			"seconds": 0.03618725901469588
 		},
 		"canterbury/grammar.lsp/ect3-unflate": {
 			"input": "canterbury/grammar.lsp/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1198,
-			"seconds": 0.10671694600023329
+			"seconds": 0.10897278622724116
 		},
 		"canterbury/grammar.lsp/ect3-fast": {
 			"input": "canterbury/grammar.lsp/ect3",
@@ -824,14 +824,14 @@
 				"--fast"
 			],
 			"bytes": 1221,
-			"seconds": 0.038001632085070014
+			"seconds": 0.03165151900611818
 		},
 		"canterbury/grammar.lsp/ect4-unflate": {
 			"input": "canterbury/grammar.lsp/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1195,
-			"seconds": 0.13244524109177291
+			"seconds": 0.09699002699926496
 		},
 		"canterbury/grammar.lsp/ect4-fast": {
 			"input": "canterbury/grammar.lsp/ect4",
@@ -840,7 +840,7 @@
 				"--fast"
 			],
 			"bytes": 1197,
-			"seconds": 0.01631916593760252
+			"seconds": 0.01805200893431902
 		},
 		"canterbury/kennedy.xls/gzip9": {
 			"input": "canterbury/kennedy.xls",
@@ -909,7 +909,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 175571,
-			"seconds": 3.424647090025246
+			"seconds": 3.051659375196323
 		},
 		"canterbury/kennedy.xls/gzip9-fast": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -918,14 +918,14 @@
 				"--fast"
 			],
 			"bytes": 209655,
-			"seconds": 0.14168036985211074
+			"seconds": 0.19271670398302376
 		},
 		"canterbury/kennedy.xls/zopfli1-unflate": {
 			"input": "canterbury/kennedy.xls/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 176039,
-			"seconds": 4.573059690184891
+			"seconds": 4.745608935831115
 		},
 		"canterbury/kennedy.xls/zopfli1-fast": {
 			"input": "canterbury/kennedy.xls/zopfli1",
@@ -934,14 +934,14 @@
 				"--fast"
 			],
 			"bytes": 181418,
-			"seconds": 0.32039649900980294
+			"seconds": 0.4108343101106584
 		},
 		"canterbury/kennedy.xls/ect1-unflate": {
 			"input": "canterbury/kennedy.xls/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 175967,
-			"seconds": 3.8256916019599885
+			"seconds": 3.440361304907128
 		},
 		"canterbury/kennedy.xls/ect1-fast": {
 			"input": "canterbury/kennedy.xls/ect1",
@@ -950,14 +950,14 @@
 				"--fast"
 			],
 			"bytes": 206909,
-			"seconds": 0.18975426093675196
+			"seconds": 0.22779079503379762
 		},
 		"canterbury/kennedy.xls/ect2-unflate": {
 			"input": "canterbury/kennedy.xls/ect2",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 186363,
-			"seconds": 26.825474550016224
+			"bytes": 186361,
+			"seconds": 39.90342556196265
 		},
 		"canterbury/kennedy.xls/ect2-fast": {
 			"input": "canterbury/kennedy.xls/ect2",
@@ -966,14 +966,14 @@
 				"--fast"
 			],
 			"bytes": 187398,
-			"seconds": 2.3089725971221924
+			"seconds": 3.3925903670024127
 		},
 		"canterbury/kennedy.xls/ect3-unflate": {
 			"input": "canterbury/kennedy.xls/ect3",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 186244,
-			"seconds": 25.577242638915777
+			"bytes": 186239,
+			"seconds": 39.38121657492593
 		},
 		"canterbury/kennedy.xls/ect3-fast": {
 			"input": "canterbury/kennedy.xls/ect3",
@@ -982,14 +982,14 @@
 				"--fast"
 			],
 			"bytes": 187182,
-			"seconds": 2.383656029123813
+			"seconds": 3.46344509604387
 		},
 		"canterbury/kennedy.xls/ect4-unflate": {
 			"input": "canterbury/kennedy.xls/ect4",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 186724,
-			"seconds": 27.503583184909075
+			"bytes": 186726,
+			"seconds": 40.935610766056925
 		},
 		"canterbury/kennedy.xls/ect4-fast": {
 			"input": "canterbury/kennedy.xls/ect4",
@@ -998,7 +998,7 @@
 				"--fast"
 			],
 			"bytes": 187752,
-			"seconds": 2.451044101966545
+			"seconds": 3.484782538143918
 		},
 		"canterbury/lcet10.txt/gzip9": {
 			"input": "canterbury/lcet10.txt",
@@ -1067,7 +1067,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 138269,
-			"seconds": 0.9941020959522575
+			"seconds": 0.9221173040568829
 		},
 		"canterbury/lcet10.txt/gzip9-fast": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -1076,14 +1076,14 @@
 				"--fast"
 			],
 			"bytes": 144408,
-			"seconds": 0.11634708312340081
+			"seconds": 0.1283340889494866
 		},
 		"canterbury/lcet10.txt/zopfli1-unflate": {
 			"input": "canterbury/lcet10.txt/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137614,
-			"seconds": 0.9356551528908312
+			"seconds": 0.8407911730464548
 		},
 		"canterbury/lcet10.txt/zopfli1-fast": {
 			"input": "canterbury/lcet10.txt/zopfli1",
@@ -1092,14 +1092,14 @@
 				"--fast"
 			],
 			"bytes": 138078,
-			"seconds": 0.13763063913211226
+			"seconds": 0.15759502304717898
 		},
 		"canterbury/lcet10.txt/ect1-unflate": {
 			"input": "canterbury/lcet10.txt/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 138175,
-			"seconds": 1.0753648548852652
+			"seconds": 0.9776345039717853
 		},
 		"canterbury/lcet10.txt/ect1-fast": {
 			"input": "canterbury/lcet10.txt/ect1",
@@ -1108,14 +1108,14 @@
 				"--fast"
 			],
 			"bytes": 144364,
-			"seconds": 0.11342296819202602
+			"seconds": 0.12469361699186265
 		},
 		"canterbury/lcet10.txt/ect2-unflate": {
 			"input": "canterbury/lcet10.txt/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137388,
-			"seconds": 1.0525494660250843
+			"seconds": 1.0072349589318037
 		},
 		"canterbury/lcet10.txt/ect2-fast": {
 			"input": "canterbury/lcet10.txt/ect2",
@@ -1124,14 +1124,14 @@
 				"--fast"
 			],
 			"bytes": 139889,
-			"seconds": 0.12606131401844323
+			"seconds": 0.14810853195376694
 		},
 		"canterbury/lcet10.txt/ect3-unflate": {
 			"input": "canterbury/lcet10.txt/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137290,
-			"seconds": 1.1359510719776154
+			"seconds": 1.1193254480604082
 		},
 		"canterbury/lcet10.txt/ect3-fast": {
 			"input": "canterbury/lcet10.txt/ect3",
@@ -1140,14 +1140,14 @@
 				"--fast"
 			],
 			"bytes": 139728,
-			"seconds": 0.12489414005540311
+			"seconds": 0.1444565320853144
 		},
 		"canterbury/lcet10.txt/ect4-unflate": {
 			"input": "canterbury/lcet10.txt/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137296,
-			"seconds": 0.8240030959714204
+			"seconds": 0.7474293808918446
 		},
 		"canterbury/lcet10.txt/ect4-fast": {
 			"input": "canterbury/lcet10.txt/ect4",
@@ -1156,7 +1156,7 @@
 				"--fast"
 			],
 			"bytes": 137854,
-			"seconds": 0.13052755291573703
+			"seconds": 0.14853353216312826
 		},
 		"canterbury/plrabn12.txt/gzip9": {
 			"input": "canterbury/plrabn12.txt",
@@ -1225,7 +1225,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 185136,
-			"seconds": 1.146150111919269
+			"seconds": 1.1144284701440483
 		},
 		"canterbury/plrabn12.txt/gzip9-fast": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -1234,14 +1234,14 @@
 				"--fast"
 			],
 			"bytes": 193854,
-			"seconds": 0.1506597448606044
+			"seconds": 0.16067379293963313
 		},
 		"canterbury/plrabn12.txt/zopfli1-unflate": {
 			"input": "canterbury/plrabn12.txt/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 184588,
-			"seconds": 1.2781953979283571
+			"seconds": 1.2363010300323367
 		},
 		"canterbury/plrabn12.txt/zopfli1-fast": {
 			"input": "canterbury/plrabn12.txt/zopfli1",
@@ -1250,14 +1250,14 @@
 				"--fast"
 			],
 			"bytes": 184972,
-			"seconds": 0.1626103399321437
+			"seconds": 0.18663708097301424
 		},
 		"canterbury/plrabn12.txt/ect1-unflate": {
 			"input": "canterbury/plrabn12.txt/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 185136,
-			"seconds": 1.1538536068983376
+			"seconds": 1.0941262000706047
 		},
 		"canterbury/plrabn12.txt/ect1-fast": {
 			"input": "canterbury/plrabn12.txt/ect1",
@@ -1266,14 +1266,14 @@
 				"--fast"
 			],
 			"bytes": 193854,
-			"seconds": 0.14281400898471475
+			"seconds": 0.16034047584980726
 		},
 		"canterbury/plrabn12.txt/ect2-unflate": {
 			"input": "canterbury/plrabn12.txt/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 184081,
-			"seconds": 1.0645366010721773
+			"seconds": 1.0539785951841623
 		},
 		"canterbury/plrabn12.txt/ect2-fast": {
 			"input": "canterbury/plrabn12.txt/ect2",
@@ -1282,14 +1282,14 @@
 				"--fast"
 			],
 			"bytes": 187581,
-			"seconds": 0.13897821097634733
+			"seconds": 0.15883276495151222
 		},
 		"canterbury/plrabn12.txt/ect3-unflate": {
 			"input": "canterbury/plrabn12.txt/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 184083,
-			"seconds": 1.307643418200314
+			"seconds": 1.2657973989844322
 		},
 		"canterbury/plrabn12.txt/ect3-fast": {
 			"input": "canterbury/plrabn12.txt/ect3",
@@ -1298,14 +1298,14 @@
 				"--fast"
 			],
 			"bytes": 187883,
-			"seconds": 0.14978323387913406
+			"seconds": 0.17270735697820783
 		},
 		"canterbury/plrabn12.txt/ect4-unflate": {
 			"input": "canterbury/plrabn12.txt/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183839,
-			"seconds": 1.1806278731673956
+			"seconds": 1.1572450040839612
 		},
 		"canterbury/plrabn12.txt/ect4-fast": {
 			"input": "canterbury/plrabn12.txt/ect4",
@@ -1314,7 +1314,7 @@
 				"--fast"
 			],
 			"bytes": 185573,
-			"seconds": 0.13376774895004928
+			"seconds": 0.14890416502021253
 		},
 		"canterbury/ptt5/gzip9": {
 			"input": "canterbury/ptt5",
@@ -1383,7 +1383,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 49230,
-			"seconds": 2.8119261949323118
+			"seconds": 1.9400416510179639
 		},
 		"canterbury/ptt5/gzip9-fast": {
 			"input": "canterbury/ptt5/gzip9",
@@ -1392,14 +1392,14 @@
 				"--fast"
 			],
 			"bytes": 51671,
-			"seconds": 0.4270612739492208
+			"seconds": 0.42452748003415763
 		},
 		"canterbury/ptt5/zopfli1-unflate": {
 			"input": "canterbury/ptt5/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48632,
-			"seconds": 1.9035688529256731
+			"seconds": 1.0303185188677162
 		},
 		"canterbury/ptt5/zopfli1-fast": {
 			"input": "canterbury/ptt5/zopfli1",
@@ -1408,14 +1408,14 @@
 				"--fast"
 			],
 			"bytes": 48731,
-			"seconds": 0.10068964213132858
+			"seconds": 0.10556516703218222
 		},
 		"canterbury/ptt5/ect1-unflate": {
 			"input": "canterbury/ptt5/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 49230,
-			"seconds": 2.791512510040775
+			"seconds": 1.9483708888292313
 		},
 		"canterbury/ptt5/ect1-fast": {
 			"input": "canterbury/ptt5/ect1",
@@ -1424,14 +1424,14 @@
 				"--fast"
 			],
 			"bytes": 51671,
-			"seconds": 0.4220115018542856
+			"seconds": 0.43514388403855264
 		},
 		"canterbury/ptt5/ect2-unflate": {
 			"input": "canterbury/ptt5/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48807,
-			"seconds": 1.6487836882006377
+			"seconds": 1.0671416071709245
 		},
 		"canterbury/ptt5/ect2-fast": {
 			"input": "canterbury/ptt5/ect2",
@@ -1440,14 +1440,14 @@
 				"--fast"
 			],
 			"bytes": 49175,
-			"seconds": 0.12100041401572526
+			"seconds": 0.12146101100370288
 		},
 		"canterbury/ptt5/ect3-unflate": {
 			"input": "canterbury/ptt5/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48683,
-			"seconds": 1.8158247771207243
+			"seconds": 1.1127236569300294
 		},
 		"canterbury/ptt5/ect3-fast": {
 			"input": "canterbury/ptt5/ect3",
@@ -1456,14 +1456,14 @@
 				"--fast"
 			],
 			"bytes": 49051,
-			"seconds": 0.11491800006479025
+			"seconds": 0.11687342915683985
 		},
 		"canterbury/ptt5/ect4-unflate": {
 			"input": "canterbury/ptt5/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48582,
-			"seconds": 1.9009469151496887
+			"seconds": 1.2996191100683063
 		},
 		"canterbury/ptt5/ect4-fast": {
 			"input": "canterbury/ptt5/ect4",
@@ -1472,7 +1472,7 @@
 				"--fast"
 			],
 			"bytes": 48583,
-			"seconds": 0.12367855804041028
+			"seconds": 0.1266563730314374
 		},
 		"canterbury/sum/gzip9": {
 			"input": "canterbury/sum",
@@ -1541,7 +1541,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 12070,
-			"seconds": 0.4192665461450815
+			"seconds": 0.38060286408290267
 		},
 		"canterbury/sum/gzip9-fast": {
 			"input": "canterbury/sum/gzip9",
@@ -1550,14 +1550,14 @@
 				"--fast"
 			],
 			"bytes": 12742,
-			"seconds": 0.08994262805208564
+			"seconds": 0.09103291598148644
 		},
 		"canterbury/sum/zopfli1-unflate": {
 			"input": "canterbury/sum/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11511,
-			"seconds": 1.5739419388119131
+			"seconds": 1.628590929089114
 		},
 		"canterbury/sum/zopfli1-fast": {
 			"input": "canterbury/sum/zopfli1",
@@ -1565,15 +1565,15 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 11668,
-			"seconds": 0.2218621450010687
+			"bytes": 11667,
+			"seconds": 0.2320196011569351
 		},
 		"canterbury/sum/ect1-unflate": {
 			"input": "canterbury/sum/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 12070,
-			"seconds": 0.41336756316013634
+			"seconds": 0.36985418293625116
 		},
 		"canterbury/sum/ect1-fast": {
 			"input": "canterbury/sum/ect1",
@@ -1582,14 +1582,14 @@
 				"--fast"
 			],
 			"bytes": 12742,
-			"seconds": 0.09118448104709387
+			"seconds": 0.09166427701711655
 		},
 		"canterbury/sum/ect2-unflate": {
 			"input": "canterbury/sum/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11690,
-			"seconds": 1.5820330558344722
+			"seconds": 1.5889021269977093
 		},
 		"canterbury/sum/ect2-fast": {
 			"input": "canterbury/sum/ect2",
@@ -1598,14 +1598,14 @@
 				"--fast"
 			],
 			"bytes": 11872,
-			"seconds": 0.3234424660913646
+			"seconds": 0.33033037814311683
 		},
 		"canterbury/sum/ect3-unflate": {
 			"input": "canterbury/sum/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11644,
-			"seconds": 1.6358931369613856
+			"seconds": 1.6720476248301566
 		},
 		"canterbury/sum/ect3-fast": {
 			"input": "canterbury/sum/ect3",
@@ -1614,14 +1614,14 @@
 				"--fast"
 			],
 			"bytes": 12002,
-			"seconds": 0.19481855700723827
+			"seconds": 0.20523153594695032
 		},
 		"canterbury/sum/ect4-unflate": {
 			"input": "canterbury/sum/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11617,
-			"seconds": 1.6254155437927693
+			"seconds": 1.6322214419487864
 		},
 		"canterbury/sum/ect4-fast": {
 			"input": "canterbury/sum/ect4",
@@ -1630,7 +1630,7 @@
 				"--fast"
 			],
 			"bytes": 11722,
-			"seconds": 0.17618769803084433
+			"seconds": 0.18580832215957344
 		},
 		"canterbury/xargs.1/gzip9": {
 			"input": "canterbury/xargs.1",
@@ -1699,7 +1699,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.08259748318232596
+			"seconds": 0.08861605613492429
 		},
 		"canterbury/xargs.1/gzip9-fast": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -1708,14 +1708,14 @@
 				"--fast"
 			],
 			"bytes": 1741,
-			"seconds": 0.01568769314326346
+			"seconds": 0.018387192860245705
 		},
 		"canterbury/xargs.1/zopfli1-unflate": {
 			"input": "canterbury/xargs.1/zopfli1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1701,
-			"seconds": 0.05606403783895075
+			"seconds": 0.04989976808428764
 		},
 		"canterbury/xargs.1/zopfli1-fast": {
 			"input": "canterbury/xargs.1/zopfli1",
@@ -1724,14 +1724,14 @@
 				"--fast"
 			],
 			"bytes": 1704,
-			"seconds": 0.019891821080818772
+			"seconds": 0.02169047389179468
 		},
 		"canterbury/xargs.1/ect1-unflate": {
 			"input": "canterbury/xargs.1/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.08338456507772207
+			"seconds": 0.08290015487000346
 		},
 		"canterbury/xargs.1/ect1-fast": {
 			"input": "canterbury/xargs.1/ect1",
@@ -1740,14 +1740,14 @@
 				"--fast"
 			],
 			"bytes": 1741,
-			"seconds": 0.01586948288604617
+			"seconds": 0.017262703040614724
 		},
 		"canterbury/xargs.1/ect2-unflate": {
 			"input": "canterbury/xargs.1/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.083463093964383
+			"seconds": 0.08296162495389581
 		},
 		"canterbury/xargs.1/ect2-fast": {
 			"input": "canterbury/xargs.1/ect2",
@@ -1756,14 +1756,14 @@
 				"--fast"
 			],
 			"bytes": 1741,
-			"seconds": 0.016366543946787715
+			"seconds": 0.017026033019647002
 		},
 		"canterbury/xargs.1/ect3-unflate": {
 			"input": "canterbury/xargs.1/ect3",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.08424896583892405
+			"seconds": 0.08375885500572622
 		},
 		"canterbury/xargs.1/ect3-fast": {
 			"input": "canterbury/xargs.1/ect3",
@@ -1772,14 +1772,14 @@
 				"--fast"
 			],
 			"bytes": 1741,
-			"seconds": 0.015509271994233131
+			"seconds": 0.01732203410938382
 		},
 		"canterbury/xargs.1/ect4-unflate": {
 			"input": "canterbury/xargs.1/ect4",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.05278554116375744
+			"seconds": 0.03901362605392933
 		},
 		"canterbury/xargs.1/ect4-fast": {
 			"input": "canterbury/xargs.1/ect4",
@@ -1788,7 +1788,7 @@
 				"--fast"
 			],
 			"bytes": 1705,
-			"seconds": 0.01859495905227959
+			"seconds": 0.01914865314029157
 		},
 		"enwik8/enwik8/gzip9": {
 			"input": "enwik8/enwik8",
@@ -1857,7 +1857,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 35071629,
-			"seconds": 238.19451232091524
+			"seconds": 230.09689168212935
 		},
 		"enwik8/enwik8/gzip9-fast": {
 			"input": "enwik8/enwik8/gzip9",
@@ -1866,14 +1866,14 @@
 				"--fast"
 			],
 			"bytes": 36438451,
-			"seconds": 27.98573432303965
+			"seconds": 31.334225768921897
 		},
 		"enwik8/enwik8/zopfli1-unflate": {
 			"input": "enwik8/enwik8/zopfli1",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34991450,
-			"seconds": 227.64611659385264
+			"bytes": 34991444,
+			"seconds": 227.99249860201962
 		},
 		"enwik8/enwik8/zopfli1-fast": {
 			"input": "enwik8/enwik8/zopfli1",
@@ -1881,15 +1881,15 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 35091715,
-			"seconds": 32.55954541196115
+			"bytes": 35091714,
+			"seconds": 36.238412582082674
 		},
 		"enwik8/enwik8/ect1-unflate": {
 			"input": "enwik8/enwik8/ect1",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 35071629,
-			"seconds": 233.98077207105234
+			"seconds": 230.00139589398168
 		},
 		"enwik8/enwik8/ect1-fast": {
 			"input": "enwik8/enwik8/ect1",
@@ -1898,14 +1898,14 @@
 				"--fast"
 			],
 			"bytes": 36438451,
-			"seconds": 27.80974478297867
+			"seconds": 31.320995521033183
 		},
 		"enwik8/enwik8/ect2-unflate": {
 			"input": "enwik8/enwik8/ect2",
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 34966755,
-			"seconds": 172.84499641112052
+			"seconds": 166.89084206707776
 		},
 		"enwik8/enwik8/ect2-fast": {
 			"input": "enwik8/enwik8/ect2",
@@ -1914,14 +1914,14 @@
 				"--fast"
 			],
 			"bytes": 35016756,
-			"seconds": 25.362461037002504
+			"seconds": 28.68389229895547
 		},
 		"enwik8/enwik8/ect3-unflate": {
 			"input": "enwik8/enwik8/ect3",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34956939,
-			"seconds": 189.3955109268427
+			"bytes": 34956938,
+			"seconds": 187.18167380895466
 		},
 		"enwik8/enwik8/ect3-fast": {
 			"input": "enwik8/enwik8/ect3",
@@ -1929,15 +1929,15 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 35011759,
-			"seconds": 27.37494812416844
+			"bytes": 35011758,
+			"seconds": 31.075043332995847
 		},
 		"enwik8/enwik8/ect4-unflate": {
 			"input": "enwik8/enwik8/ect4",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34952835,
-			"seconds": 80.50139242201112
+			"bytes": 34952834,
+			"seconds": 82.16614558501169
 		},
 		"enwik8/enwik8/ect4-fast": {
 			"input": "enwik8/enwik8/ect4",
@@ -1946,7 +1946,7 @@
 				"--fast"
 			],
 			"bytes": 34962182,
-			"seconds": 27.01370313600637
+			"seconds": 30.18343543098308
 		},
 		"canterbury/alice29.txt/zopfli5": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -1964,7 +1964,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51421,
-			"seconds": 0.3679611880797893
+			"seconds": 0.3200166178867221
 		},
 		"canterbury/alice29.txt/zopfli5-fast": {
 			"input": "canterbury/alice29.txt/zopfli5",
@@ -1973,7 +1973,7 @@
 				"--fast"
 			],
 			"bytes": 51479,
-			"seconds": 0.07054568384774029
+			"seconds": 0.07680783397518098
 		},
 		"canterbury/alice29.txt/zopfli15": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -1991,7 +1991,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51419,
-			"seconds": 0.2795871780253947
+			"seconds": 0.2254958599805832
 		},
 		"canterbury/alice29.txt/zopfli15-fast": {
 			"input": "canterbury/alice29.txt/zopfli15",
@@ -2000,7 +2000,7 @@
 				"--fast"
 			],
 			"bytes": 51461,
-			"seconds": 0.08366143680177629
+			"seconds": 0.08789474610239267
 		},
 		"canterbury/alice29.txt/zopfli30": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2018,7 +2018,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51419,
-			"seconds": 0.28470680001191795
+			"seconds": 0.22747533186338842
 		},
 		"canterbury/alice29.txt/zopfli30-fast": {
 			"input": "canterbury/alice29.txt/zopfli30",
@@ -2027,7 +2027,7 @@
 				"--fast"
 			],
 			"bytes": 51461,
-			"seconds": 0.08268481399863958
+			"seconds": 0.08977633598260581
 		},
 		"canterbury/alice29.txt/ect5": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2044,7 +2044,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51493,
-			"seconds": 0.42544592916965485
+			"seconds": 0.4091732238885015
 		},
 		"canterbury/alice29.txt/ect5-fast": {
 			"input": "canterbury/alice29.txt/ect5",
@@ -2053,7 +2053,7 @@
 				"--fast"
 			],
 			"bytes": 51530,
-			"seconds": 0.06175171211361885
+			"seconds": 0.06938421190716326
 		},
 		"canterbury/alice29.txt/ect6": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2070,7 +2070,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51483,
-			"seconds": 0.29779327288269997
+			"seconds": 0.29057588381692767
 		},
 		"canterbury/alice29.txt/ect6-fast": {
 			"input": "canterbury/alice29.txt/ect6",
@@ -2079,7 +2079,7 @@
 				"--fast"
 			],
 			"bytes": 51489,
-			"seconds": 0.05425752396695316
+			"seconds": 0.05942172999493778
 		},
 		"canterbury/alice29.txt/ect7": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2096,7 +2096,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51483,
-			"seconds": 0.2869323769118637
+			"seconds": 0.2764238310046494
 		},
 		"canterbury/alice29.txt/ect7-fast": {
 			"input": "canterbury/alice29.txt/ect7",
@@ -2105,7 +2105,7 @@
 				"--fast"
 			],
 			"bytes": 51488,
-			"seconds": 0.05304956994950771
+			"seconds": 0.05919347004964948
 		},
 		"canterbury/alice29.txt/ect8": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2122,7 +2122,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51480,
-			"seconds": 0.30313243600539863
+			"seconds": 0.2847333620302379
 		},
 		"canterbury/alice29.txt/ect8-fast": {
 			"input": "canterbury/alice29.txt/ect8",
@@ -2131,7 +2131,7 @@
 				"--fast"
 			],
 			"bytes": 51486,
-			"seconds": 0.05772212310694158
+			"seconds": 0.06360900192521513
 		},
 		"canterbury/alice29.txt/ect9": {
 			"input": "canterbury/alice29.txt/gzip9",
@@ -2148,7 +2148,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 51480,
-			"seconds": 0.29449197510257363
+			"seconds": 0.2948382741305977
 		},
 		"canterbury/alice29.txt/ect9-fast": {
 			"input": "canterbury/alice29.txt/ect9",
@@ -2157,7 +2157,7 @@
 				"--fast"
 			],
 			"bytes": 51486,
-			"seconds": 0.058103322982788086
+			"seconds": 0.06363171199336648
 		},
 		"canterbury/asyoulik.txt/zopfli5": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2175,7 +2175,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46304,
-			"seconds": 0.4340111289639026
+			"seconds": 0.4142304649576545
 		},
 		"canterbury/asyoulik.txt/zopfli5-fast": {
 			"input": "canterbury/asyoulik.txt/zopfli5",
@@ -2184,7 +2184,7 @@
 				"--fast"
 			],
 			"bytes": 46351,
-			"seconds": 0.0883694279473275
+			"seconds": 0.09975421917624772
 		},
 		"canterbury/asyoulik.txt/zopfli15": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2202,7 +2202,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46297,
-			"seconds": 0.49709454411640763
+			"seconds": 0.47480917698703706
 		},
 		"canterbury/asyoulik.txt/zopfli15-fast": {
 			"input": "canterbury/asyoulik.txt/zopfli15",
@@ -2211,7 +2211,7 @@
 				"--fast"
 			],
 			"bytes": 46333,
-			"seconds": 0.08791963686235249
+			"seconds": 0.099278629058972
 		},
 		"canterbury/asyoulik.txt/zopfli30": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2229,7 +2229,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46296,
-			"seconds": 0.5157535090111196
+			"seconds": 0.5020065431017429
 		},
 		"canterbury/asyoulik.txt/zopfli30-fast": {
 			"input": "canterbury/asyoulik.txt/zopfli30",
@@ -2238,7 +2238,7 @@
 				"--fast"
 			],
 			"bytes": 46333,
-			"seconds": 0.08652311307378113
+			"seconds": 0.1001073878724128
 		},
 		"canterbury/asyoulik.txt/ect5": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2255,7 +2255,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46315,
-			"seconds": 0.5021916460245848
+			"seconds": 0.4759425478987396
 		},
 		"canterbury/asyoulik.txt/ect5-fast": {
 			"input": "canterbury/asyoulik.txt/ect5",
@@ -2264,7 +2264,7 @@
 				"--fast"
 			],
 			"bytes": 46345,
-			"seconds": 0.0447425099555403
+			"seconds": 0.05031086807139218
 		},
 		"canterbury/asyoulik.txt/ect6": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2281,7 +2281,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46290,
-			"seconds": 0.4158138439524919
+			"seconds": 0.37333092908374965
 		},
 		"canterbury/asyoulik.txt/ect6-fast": {
 			"input": "canterbury/asyoulik.txt/ect6",
@@ -2290,7 +2290,7 @@
 				"--fast"
 			],
 			"bytes": 46317,
-			"seconds": 0.05649982998147607
+			"seconds": 0.06745104282163084
 		},
 		"canterbury/asyoulik.txt/ect7": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2307,7 +2307,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46289,
-			"seconds": 0.37712678615935147
+			"seconds": 0.3362386520020664
 		},
 		"canterbury/asyoulik.txt/ect7-fast": {
 			"input": "canterbury/asyoulik.txt/ect7",
@@ -2316,7 +2316,7 @@
 				"--fast"
 			],
 			"bytes": 46302,
-			"seconds": 0.07618952891789377
+			"seconds": 0.08668715693056583
 		},
 		"canterbury/asyoulik.txt/ect8": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2333,7 +2333,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46290,
-			"seconds": 0.3928044370841235
+			"seconds": 0.32980619091540575
 		},
 		"canterbury/asyoulik.txt/ect8-fast": {
 			"input": "canterbury/asyoulik.txt/ect8",
@@ -2342,7 +2342,7 @@
 				"--fast"
 			],
 			"bytes": 46303,
-			"seconds": 0.07136203395202756
+			"seconds": 0.08425050601363182
 		},
 		"canterbury/asyoulik.txt/ect9": {
 			"input": "canterbury/asyoulik.txt/gzip9",
@@ -2359,7 +2359,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 46292,
-			"seconds": 0.3733590489719063
+			"seconds": 0.3463355938438326
 		},
 		"canterbury/asyoulik.txt/ect9-fast": {
 			"input": "canterbury/asyoulik.txt/ect9",
@@ -2368,7 +2368,7 @@
 				"--fast"
 			],
 			"bytes": 46301,
-			"seconds": 0.08645592210814357
+			"seconds": 0.0961127991322428
 		},
 		"canterbury/cp.html/zopfli5": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2386,7 +2386,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7707,
-			"seconds": 0.10978737892583013
+			"seconds": 0.08526976499706507
 		},
 		"canterbury/cp.html/zopfli5-fast": {
 			"input": "canterbury/cp.html/zopfli5",
@@ -2395,7 +2395,7 @@
 				"--fast"
 			],
 			"bytes": 7712,
-			"seconds": 0.02821197104640305
+			"seconds": 0.0306261470541358
 		},
 		"canterbury/cp.html/zopfli15": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2413,7 +2413,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7707,
-			"seconds": 0.11159750609658659
+			"seconds": 0.08711409498937428
 		},
 		"canterbury/cp.html/zopfli15-fast": {
 			"input": "canterbury/cp.html/zopfli15",
@@ -2422,7 +2422,7 @@
 				"--fast"
 			],
 			"bytes": 7712,
-			"seconds": 0.02783885714598
+			"seconds": 0.03012583707459271
 		},
 		"canterbury/cp.html/zopfli30": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2440,7 +2440,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7709,
-			"seconds": 0.1164919959846884
+			"seconds": 0.09157892712391913
 		},
 		"canterbury/cp.html/zopfli30-fast": {
 			"input": "canterbury/cp.html/zopfli30",
@@ -2449,7 +2449,7 @@
 				"--fast"
 			],
 			"bytes": 7712,
-			"seconds": 0.03337045293301344
+			"seconds": 0.03678443701937795
 		},
 		"canterbury/cp.html/ect5": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2466,7 +2466,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7705,
-			"seconds": 0.10836100508458912
+			"seconds": 0.08621312584728003
 		},
 		"canterbury/cp.html/ect5-fast": {
 			"input": "canterbury/cp.html/ect5",
@@ -2475,7 +2475,7 @@
 				"--fast"
 			],
 			"bytes": 7709,
-			"seconds": 0.030592146795243025
+			"seconds": 0.03296051500365138
 		},
 		"canterbury/cp.html/ect6": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2492,7 +2492,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7705,
-			"seconds": 0.0902882709633559
+			"seconds": 0.06857082387432456
 		},
 		"canterbury/cp.html/ect6-fast": {
 			"input": "canterbury/cp.html/ect6",
@@ -2501,7 +2501,7 @@
 				"--fast"
 			],
 			"bytes": 7706,
-			"seconds": 0.034838167019188404
+			"seconds": 0.03653715690597892
 		},
 		"canterbury/cp.html/ect7": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2518,7 +2518,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7705,
-			"seconds": 0.09476625197567046
+			"seconds": 0.07235220307484269
 		},
 		"canterbury/cp.html/ect7-fast": {
 			"input": "canterbury/cp.html/ect7",
@@ -2527,7 +2527,7 @@
 				"--fast"
 			],
 			"bytes": 7706,
-			"seconds": 0.03405827493406832
+			"seconds": 0.0341676480602473
 		},
 		"canterbury/cp.html/ect8": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2544,7 +2544,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7705,
-			"seconds": 0.10226787184365094
+			"seconds": 0.07970695500262082
 		},
 		"canterbury/cp.html/ect8-fast": {
 			"input": "canterbury/cp.html/ect8",
@@ -2553,7 +2553,7 @@
 				"--fast"
 			],
 			"bytes": 7706,
-			"seconds": 0.037193940952420235
+			"seconds": 0.04110346804372966
 		},
 		"canterbury/cp.html/ect9": {
 			"input": "canterbury/cp.html/gzip9",
@@ -2570,7 +2570,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 7702,
-			"seconds": 0.10628025280311704
+			"seconds": 0.08064463501796126
 		},
 		"canterbury/cp.html/ect9-fast": {
 			"input": "canterbury/cp.html/ect9",
@@ -2579,7 +2579,7 @@
 				"--fast"
 			],
 			"bytes": 7704,
-			"seconds": 0.04456470999866724
+			"seconds": 0.046747667947784066
 		},
 		"canterbury/fields.c/zopfli5": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2597,7 +2597,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3012,
-			"seconds": 0.18783697998151183
+			"seconds": 0.18422470521181822
 		},
 		"canterbury/fields.c/zopfli5-fast": {
 			"input": "canterbury/fields.c/zopfli5",
@@ -2606,7 +2606,7 @@
 				"--fast"
 			],
 			"bytes": 3015,
-			"seconds": 0.05431919591501355
+			"seconds": 0.0573301010299474
 		},
 		"canterbury/fields.c/zopfli15": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2624,7 +2624,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3012,
-			"seconds": 0.19442779780365527
+			"seconds": 0.19233240699395537
 		},
 		"canterbury/fields.c/zopfli15-fast": {
 			"input": "canterbury/fields.c/zopfli15",
@@ -2633,7 +2633,7 @@
 				"--fast"
 			],
 			"bytes": 3012,
-			"seconds": 0.06413432816043496
+			"seconds": 0.0663773319683969
 		},
 		"canterbury/fields.c/zopfli30": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2651,7 +2651,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3010,
-			"seconds": 0.20549930608831346
+			"seconds": 0.19903257815167308
 		},
 		"canterbury/fields.c/zopfli30-fast": {
 			"input": "canterbury/fields.c/zopfli30",
@@ -2660,7 +2660,7 @@
 				"--fast"
 			],
 			"bytes": 3012,
-			"seconds": 0.029037320986390114
+			"seconds": 0.030638004885986447
 		},
 		"canterbury/fields.c/ect5": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2677,7 +2677,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3015,
-			"seconds": 0.17911185091361403
+			"seconds": 0.1949494769796729
 		},
 		"canterbury/fields.c/ect5-fast": {
 			"input": "canterbury/fields.c/ect5",
@@ -2686,7 +2686,7 @@
 				"--fast"
 			],
 			"bytes": 3017,
-			"seconds": 0.02965463208965957
+			"seconds": 0.031402395106852055
 		},
 		"canterbury/fields.c/ect6": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2703,7 +2703,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3015,
-			"seconds": 0.135464423103258
+			"seconds": 0.1443443971220404
 		},
 		"canterbury/fields.c/ect6-fast": {
 			"input": "canterbury/fields.c/ect6",
@@ -2712,7 +2712,7 @@
 				"--fast"
 			],
 			"bytes": 3016,
-			"seconds": 0.0273743758443743
+			"seconds": 0.029216805938631296
 		},
 		"canterbury/fields.c/ect7": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2729,7 +2729,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3013,
-			"seconds": 0.15096565894782543
+			"seconds": 0.15365165914408863
 		},
 		"canterbury/fields.c/ect7-fast": {
 			"input": "canterbury/fields.c/ect7",
@@ -2738,7 +2738,7 @@
 				"--fast"
 			],
 			"bytes": 3015,
-			"seconds": 0.04082875093445182
+			"seconds": 0.04456640803255141
 		},
 		"canterbury/fields.c/ect8": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2755,7 +2755,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3012,
-			"seconds": 0.16196416993625462
+			"seconds": 0.17076089209876955
 		},
 		"canterbury/fields.c/ect8-fast": {
 			"input": "canterbury/fields.c/ect8",
@@ -2764,7 +2764,7 @@
 				"--fast"
 			],
 			"bytes": 3012,
-			"seconds": 0.032462118891999125
+			"seconds": 0.03582072793506086
 		},
 		"canterbury/fields.c/ect9": {
 			"input": "canterbury/fields.c/gzip9",
@@ -2781,7 +2781,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 3011,
-			"seconds": 0.1529530279804021
+			"seconds": 0.16670223185792565
 		},
 		"canterbury/fields.c/ect9-fast": {
 			"input": "canterbury/fields.c/ect9",
@@ -2790,7 +2790,7 @@
 				"--fast"
 			],
 			"bytes": 3011,
-			"seconds": 0.03377359197475016
+			"seconds": 0.03502297610975802
 		},
 		"canterbury/grammar.lsp/zopfli5": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2808,7 +2808,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1192,
-			"seconds": 0.1284813340753317
+			"seconds": 0.12855964503251016
 		},
 		"canterbury/grammar.lsp/zopfli5-fast": {
 			"input": "canterbury/grammar.lsp/zopfli5",
@@ -2817,7 +2817,7 @@
 				"--fast"
 			],
 			"bytes": 1194,
-			"seconds": 0.019900119863450527
+			"seconds": 0.020316574024036527
 		},
 		"canterbury/grammar.lsp/zopfli15": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2835,7 +2835,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1192,
-			"seconds": 0.13373865094035864
+			"seconds": 0.14226610702462494
 		},
 		"canterbury/grammar.lsp/zopfli15-fast": {
 			"input": "canterbury/grammar.lsp/zopfli15",
@@ -2844,7 +2844,7 @@
 				"--fast"
 			],
 			"bytes": 1194,
-			"seconds": 0.024516580859199166
+			"seconds": 0.02653834386728704
 		},
 		"canterbury/grammar.lsp/zopfli30": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2862,7 +2862,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1194,
-			"seconds": 0.0794899738393724
+			"seconds": 0.06914583290927112
 		},
 		"canterbury/grammar.lsp/zopfli30-fast": {
 			"input": "canterbury/grammar.lsp/zopfli30",
@@ -2871,7 +2871,7 @@
 				"--fast"
 			],
 			"bytes": 1194,
-			"seconds": 0.018828016938641667
+			"seconds": 0.0201809739228338
 		},
 		"canterbury/grammar.lsp/ect5": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2888,7 +2888,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1193,
-			"seconds": 0.05371784116141498
+			"seconds": 0.04136527795344591
 		},
 		"canterbury/grammar.lsp/ect5-fast": {
 			"input": "canterbury/grammar.lsp/ect5",
@@ -2897,7 +2897,7 @@
 				"--fast"
 			],
 			"bytes": 1194,
-			"seconds": 0.018993498058989644
+			"seconds": 0.020295734051615
 		},
 		"canterbury/grammar.lsp/ect6": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2914,7 +2914,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1192,
-			"seconds": 0.1113075939938426
+			"seconds": 0.10742155998013914
 		},
 		"canterbury/grammar.lsp/ect6-fast": {
 			"input": "canterbury/grammar.lsp/ect6",
@@ -2923,7 +2923,7 @@
 				"--fast"
 			],
 			"bytes": 1193,
-			"seconds": 0.027193299029022455
+			"seconds": 0.028460046043619514
 		},
 		"canterbury/grammar.lsp/ect7": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2940,7 +2940,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1192,
-			"seconds": 0.10974544007331133
+			"seconds": 0.10453249886631966
 		},
 		"canterbury/grammar.lsp/ect7-fast": {
 			"input": "canterbury/grammar.lsp/ect7",
@@ -2949,7 +2949,7 @@
 				"--fast"
 			],
 			"bytes": 1193,
-			"seconds": 0.01340779080055654
+			"seconds": 0.014377763960510492
 		},
 		"canterbury/grammar.lsp/ect8": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2966,7 +2966,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1192,
-			"seconds": 0.10831367620266974
+			"seconds": 0.10576016991399229
 		},
 		"canterbury/grammar.lsp/ect8-fast": {
 			"input": "canterbury/grammar.lsp/ect8",
@@ -2975,7 +2975,7 @@
 				"--fast"
 			],
 			"bytes": 1193,
-			"seconds": 0.013349962886422873
+			"seconds": 0.013716371962800622
 		},
 		"canterbury/grammar.lsp/ect9": {
 			"input": "canterbury/grammar.lsp/gzip9",
@@ -2992,7 +2992,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1191,
-			"seconds": 0.07099649310112
+			"seconds": 0.06410563201643527
 		},
 		"canterbury/grammar.lsp/ect9-fast": {
 			"input": "canterbury/grammar.lsp/ect9",
@@ -3001,7 +3001,7 @@
 				"--fast"
 			],
 			"bytes": 1191,
-			"seconds": 0.010692236945033073
+			"seconds": 0.0113931221421808
 		},
 		"canterbury/kennedy.xls/zopfli5": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3019,7 +3019,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 175718,
-			"seconds": 3.830009038792923
+			"seconds": 3.6892675410490483
 		},
 		"canterbury/kennedy.xls/zopfli5-fast": {
 			"input": "canterbury/kennedy.xls/zopfli5",
@@ -3028,7 +3028,7 @@
 				"--fast"
 			],
 			"bytes": 177336,
-			"seconds": 0.24026527884416282
+			"seconds": 0.327682564035058
 		},
 		"canterbury/kennedy.xls/zopfli15": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3046,7 +3046,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 175202,
-			"seconds": 4.345274485880509
+			"seconds": 4.26214164798148
 		},
 		"canterbury/kennedy.xls/zopfli15-fast": {
 			"input": "canterbury/kennedy.xls/zopfli15",
@@ -3055,7 +3055,7 @@
 				"--fast"
 			],
 			"bytes": 176090,
-			"seconds": 0.1968690629582852
+			"seconds": 0.2589077309239656
 		},
 		"canterbury/kennedy.xls/zopfli30": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3073,7 +3073,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 175257,
-			"seconds": 4.6314509368967265
+			"seconds": 4.643233775161207
 		},
 		"canterbury/kennedy.xls/zopfli30-fast": {
 			"input": "canterbury/kennedy.xls/zopfli30",
@@ -3082,7 +3082,7 @@
 				"--fast"
 			],
 			"bytes": 175995,
-			"seconds": 0.19499494810588658
+			"seconds": 0.26167883398011327
 		},
 		"canterbury/kennedy.xls/ect5": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3099,7 +3099,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 186296,
-			"seconds": 25.845219652168453
+			"seconds": 37.48711414798163
 		},
 		"canterbury/kennedy.xls/ect5-fast": {
 			"input": "canterbury/kennedy.xls/ect5",
@@ -3108,7 +3108,7 @@
 				"--fast"
 			],
 			"bytes": 186876,
-			"seconds": 2.2781772350426763
+			"seconds": 3.2573589850217104
 		},
 		"canterbury/kennedy.xls/ect6": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3124,8 +3124,8 @@
 			"input": "canterbury/kennedy.xls/ect6",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 185648,
-			"seconds": 25.66762205492705
+			"bytes": 185644,
+			"seconds": 36.68362642102875
 		},
 		"canterbury/kennedy.xls/ect6-fast": {
 			"input": "canterbury/kennedy.xls/ect6",
@@ -3134,7 +3134,7 @@
 				"--fast"
 			],
 			"bytes": 185936,
-			"seconds": 2.0191485290415585
+			"seconds": 3.052294572815299
 		},
 		"canterbury/kennedy.xls/ect7": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3151,7 +3151,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183782,
-			"seconds": 26.055691687157378
+			"seconds": 36.84366633789614
 		},
 		"canterbury/kennedy.xls/ect7-fast": {
 			"input": "canterbury/kennedy.xls/ect7",
@@ -3160,7 +3160,7 @@
 				"--fast"
 			],
 			"bytes": 184155,
-			"seconds": 1.9933091159909964
+			"seconds": 2.9580081610474735
 		},
 		"canterbury/kennedy.xls/ect8": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3177,7 +3177,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 180330,
-			"seconds": 26.927197723882273
+			"seconds": 36.48691852996126
 		},
 		"canterbury/kennedy.xls/ect8-fast": {
 			"input": "canterbury/kennedy.xls/ect8",
@@ -3186,7 +3186,7 @@
 				"--fast"
 			],
 			"bytes": 180794,
-			"seconds": 1.6421271720901132
+			"seconds": 2.3739527319557965
 		},
 		"canterbury/kennedy.xls/ect9": {
 			"input": "canterbury/kennedy.xls/gzip9",
@@ -3203,7 +3203,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 179898,
-			"seconds": 26.85838937200606
+			"seconds": 36.62215017504059
 		},
 		"canterbury/kennedy.xls/ect9-fast": {
 			"input": "canterbury/kennedy.xls/ect9",
@@ -3212,7 +3212,7 @@
 				"--fast"
 			],
 			"bytes": 180357,
-			"seconds": 1.6003918799106032
+			"seconds": 2.2971683570649475
 		},
 		"canterbury/lcet10.txt/zopfli5": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3230,7 +3230,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137155,
-			"seconds": 0.6125569848809391
+			"seconds": 0.5317819251213223
 		},
 		"canterbury/lcet10.txt/zopfli5-fast": {
 			"input": "canterbury/lcet10.txt/zopfli5",
@@ -3239,7 +3239,7 @@
 				"--fast"
 			],
 			"bytes": 137297,
-			"seconds": 0.11279006395488977
+			"seconds": 0.12367581413127482
 		},
 		"canterbury/lcet10.txt/zopfli15": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3257,7 +3257,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137128,
-			"seconds": 0.7439293239731342
+			"seconds": 0.6393407240975648
 		},
 		"canterbury/lcet10.txt/zopfli15-fast": {
 			"input": "canterbury/lcet10.txt/zopfli15",
@@ -3266,7 +3266,7 @@
 				"--fast"
 			],
 			"bytes": 137237,
-			"seconds": 0.13502207701094449
+			"seconds": 0.14948735502548516
 		},
 		"canterbury/lcet10.txt/zopfli30": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3284,7 +3284,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137127,
-			"seconds": 0.782450637081638
+			"seconds": 0.6545140498783439
 		},
 		"canterbury/lcet10.txt/zopfli30-fast": {
 			"input": "canterbury/lcet10.txt/zopfli30",
@@ -3293,7 +3293,7 @@
 				"--fast"
 			],
 			"bytes": 137236,
-			"seconds": 0.11231915303505957
+			"seconds": 0.12315833615139127
 		},
 		"canterbury/lcet10.txt/ect5": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3310,7 +3310,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137271,
-			"seconds": 0.6382121269125491
+			"seconds": 0.5320504549890757
 		},
 		"canterbury/lcet10.txt/ect5-fast": {
 			"input": "canterbury/lcet10.txt/ect5",
@@ -3319,7 +3319,7 @@
 				"--fast"
 			],
 			"bytes": 137341,
-			"seconds": 0.08241256093606353
+			"seconds": 0.0807563099078834
 		},
 		"canterbury/lcet10.txt/ect6": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3336,7 +3336,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137054,
-			"seconds": 0.6461255981121212
+			"seconds": 0.5586280450224876
 		},
 		"canterbury/lcet10.txt/ect6-fast": {
 			"input": "canterbury/lcet10.txt/ect6",
@@ -3345,7 +3345,7 @@
 				"--fast"
 			],
 			"bytes": 137083,
-			"seconds": 0.08328439318574965
+			"seconds": 0.08907724311575294
 		},
 		"canterbury/lcet10.txt/ect7": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3362,7 +3362,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137052,
-			"seconds": 0.6207651540171355
+			"seconds": 0.5489747829269618
 		},
 		"canterbury/lcet10.txt/ect7-fast": {
 			"input": "canterbury/lcet10.txt/ect7",
@@ -3371,7 +3371,7 @@
 				"--fast"
 			],
 			"bytes": 137078,
-			"seconds": 0.08211414981633425
+			"seconds": 0.08468713983893394
 		},
 		"canterbury/lcet10.txt/ect8": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3388,7 +3388,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137011,
-			"seconds": 0.8511889651417732
+			"seconds": 0.6915639529470354
 		},
 		"canterbury/lcet10.txt/ect8-fast": {
 			"input": "canterbury/lcet10.txt/ect8",
@@ -3397,7 +3397,7 @@
 				"--fast"
 			],
 			"bytes": 137039,
-			"seconds": 0.12161572300828993
+			"seconds": 0.13446507905609906
 		},
 		"canterbury/lcet10.txt/ect9": {
 			"input": "canterbury/lcet10.txt/gzip9",
@@ -3414,7 +3414,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 137012,
-			"seconds": 0.8046821609605104
+			"seconds": 0.7099511420819908
 		},
 		"canterbury/lcet10.txt/ect9-fast": {
 			"input": "canterbury/lcet10.txt/ect9",
@@ -3423,7 +3423,7 @@
 				"--fast"
 			],
 			"bytes": 137038,
-			"seconds": 0.12422938202507794
+			"seconds": 0.13551408099010587
 		},
 		"canterbury/plrabn12.txt/zopfli5": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3441,7 +3441,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 184319,
-			"seconds": 1.2045970619656146
+			"seconds": 1.1670320809353143
 		},
 		"canterbury/plrabn12.txt/zopfli5-fast": {
 			"input": "canterbury/plrabn12.txt/zopfli5",
@@ -3449,8 +3449,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 184544,
-			"seconds": 0.15847886493429542
+			"bytes": 184543,
+			"seconds": 0.17842356394976377
 		},
 		"canterbury/plrabn12.txt/zopfli15": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3468,7 +3468,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 184272,
-			"seconds": 1.2579972399398685
+			"seconds": 1.2574673460330814
 		},
 		"canterbury/plrabn12.txt/zopfli15-fast": {
 			"input": "canterbury/plrabn12.txt/zopfli15",
@@ -3477,7 +3477,7 @@
 				"--fast"
 			],
 			"bytes": 184484,
-			"seconds": 0.145180111983791
+			"seconds": 0.16571745090186596
 		},
 		"canterbury/plrabn12.txt/zopfli30": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3495,7 +3495,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183805,
-			"seconds": 0.966749562881887
+			"seconds": 0.9429263200145215
 		},
 		"canterbury/plrabn12.txt/zopfli30-fast": {
 			"input": "canterbury/plrabn12.txt/zopfli30",
@@ -3504,7 +3504,7 @@
 				"--fast"
 			],
 			"bytes": 183960,
-			"seconds": 0.14352996600791812
+			"seconds": 0.16387026105076075
 		},
 		"canterbury/plrabn12.txt/ect5": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3521,7 +3521,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183729,
-			"seconds": 1.2012445121072233
+			"seconds": 1.1821086890995502
 		},
 		"canterbury/plrabn12.txt/ect5-fast": {
 			"input": "canterbury/plrabn12.txt/ect5",
@@ -3530,7 +3530,7 @@
 				"--fast"
 			],
 			"bytes": 183921,
-			"seconds": 0.1336378138512373
+			"seconds": 0.14256375306285918
 		},
 		"canterbury/plrabn12.txt/ect6": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3547,7 +3547,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183802,
-			"seconds": 0.8235173751600087
+			"seconds": 0.7733936570584774
 		},
 		"canterbury/plrabn12.txt/ect6-fast": {
 			"input": "canterbury/plrabn12.txt/ect6",
@@ -3556,7 +3556,7 @@
 				"--fast"
 			],
 			"bytes": 183815,
-			"seconds": 0.12719820789061487
+			"seconds": 0.14279967406764627
 		},
 		"canterbury/plrabn12.txt/ect7": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3573,7 +3573,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183823,
-			"seconds": 0.7330697081051767
+			"seconds": 0.6622312080580741
 		},
 		"canterbury/plrabn12.txt/ect7-fast": {
 			"input": "canterbury/plrabn12.txt/ect7",
@@ -3582,7 +3582,7 @@
 				"--fast"
 			],
 			"bytes": 183832,
-			"seconds": 0.12581370398402214
+			"seconds": 0.14245591405779123
 		},
 		"canterbury/plrabn12.txt/ect8": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3599,7 +3599,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183808,
-			"seconds": 0.8945747669786215
+			"seconds": 0.8452292149886489
 		},
 		"canterbury/plrabn12.txt/ect8-fast": {
 			"input": "canterbury/plrabn12.txt/ect8",
@@ -3608,7 +3608,7 @@
 				"--fast"
 			],
 			"bytes": 183818,
-			"seconds": 0.11808737507089972
+			"seconds": 0.13526864093728364
 		},
 		"canterbury/plrabn12.txt/ect9": {
 			"input": "canterbury/plrabn12.txt/gzip9",
@@ -3625,7 +3625,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 183806,
-			"seconds": 0.8997941699344665
+			"seconds": 0.8687396349851042
 		},
 		"canterbury/plrabn12.txt/ect9-fast": {
 			"input": "canterbury/plrabn12.txt/ect9",
@@ -3634,7 +3634,7 @@
 				"--fast"
 			],
 			"bytes": 183816,
-			"seconds": 0.11002665618434548
+			"seconds": 0.12511110794730484
 		},
 		"canterbury/ptt5/zopfli5": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3652,7 +3652,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48551,
-			"seconds": 1.6963763791136444
+			"seconds": 0.9753639551345259
 		},
 		"canterbury/ptt5/zopfli5-fast": {
 			"input": "canterbury/ptt5/zopfli5",
@@ -3661,7 +3661,7 @@
 				"--fast"
 			],
 			"bytes": 48569,
-			"seconds": 0.10535343503579497
+			"seconds": 0.10646993992850184
 		},
 		"canterbury/ptt5/zopfli15": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3679,7 +3679,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48526,
-			"seconds": 1.6459475739393383
+			"seconds": 0.9759750571101904
 		},
 		"canterbury/ptt5/zopfli15-fast": {
 			"input": "canterbury/ptt5/zopfli15",
@@ -3688,7 +3688,7 @@
 				"--fast"
 			],
 			"bytes": 48526,
-			"seconds": 0.12221086700446904
+			"seconds": 0.1261640579905361
 		},
 		"canterbury/ptt5/zopfli30": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3706,7 +3706,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48524,
-			"seconds": 1.9912783580366522
+			"seconds": 1.0710644838400185
 		},
 		"canterbury/ptt5/zopfli30-fast": {
 			"input": "canterbury/ptt5/zopfli30",
@@ -3715,7 +3715,7 @@
 				"--fast"
 			],
 			"bytes": 48524,
-			"seconds": 0.12762749008834362
+			"seconds": 0.12852612882852554
 		},
 		"canterbury/ptt5/ect5": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3732,7 +3732,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48606,
-			"seconds": 2.0412947898730636
+			"seconds": 1.2920711969491094
 		},
 		"canterbury/ptt5/ect5-fast": {
 			"input": "canterbury/ptt5/ect5",
@@ -3741,7 +3741,7 @@
 				"--fast"
 			],
 			"bytes": 48627,
-			"seconds": 0.11829737504012883
+			"seconds": 0.128819728968665
 		},
 		"canterbury/ptt5/ect6": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3758,7 +3758,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48550,
-			"seconds": 1.9022623430937529
+			"seconds": 1.2428788100369275
 		},
 		"canterbury/ptt5/ect6-fast": {
 			"input": "canterbury/ptt5/ect6",
@@ -3767,7 +3767,7 @@
 				"--fast"
 			],
 			"bytes": 48552,
-			"seconds": 0.08420403487980366
+			"seconds": 0.08992307493463159
 		},
 		"canterbury/ptt5/ect7": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3784,7 +3784,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48532,
-			"seconds": 1.8202570129651576
+			"seconds": 1.1924767738673836
 		},
 		"canterbury/ptt5/ect7-fast": {
 			"input": "canterbury/ptt5/ect7",
@@ -3793,7 +3793,7 @@
 				"--fast"
 			],
 			"bytes": 48532,
-			"seconds": 0.0993060318287462
+			"seconds": 0.10602028016000986
 		},
 		"canterbury/ptt5/ect8": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3810,7 +3810,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48532,
-			"seconds": 1.8176143169403076
+			"seconds": 1.1840542790014297
 		},
 		"canterbury/ptt5/ect8-fast": {
 			"input": "canterbury/ptt5/ect8",
@@ -3819,7 +3819,7 @@
 				"--fast"
 			],
 			"bytes": 48532,
-			"seconds": 0.09931197995319963
+			"seconds": 0.10464075207710266
 		},
 		"canterbury/ptt5/ect9": {
 			"input": "canterbury/ptt5/gzip9",
@@ -3836,7 +3836,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 48532,
-			"seconds": 1.8137601469643414
+			"seconds": 1.1791230980306864
 		},
 		"canterbury/ptt5/ect9-fast": {
 			"input": "canterbury/ptt5/ect9",
@@ -3845,7 +3845,7 @@
 				"--fast"
 			],
 			"bytes": 48532,
-			"seconds": 0.1016529849730432
+			"seconds": 0.10185281001031399
 		},
 		"canterbury/sum/zopfli5": {
 			"input": "canterbury/sum/gzip9",
@@ -3863,7 +3863,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11509,
-			"seconds": 1.265484891133383
+			"seconds": 1.3699326131027192
 		},
 		"canterbury/sum/zopfli5-fast": {
 			"input": "canterbury/sum/zopfli5",
@@ -3872,7 +3872,7 @@
 				"--fast"
 			],
 			"bytes": 11562,
-			"seconds": 0.16725645400583744
+			"seconds": 0.17741409898735583
 		},
 		"canterbury/sum/zopfli15": {
 			"input": "canterbury/sum/gzip9",
@@ -3889,8 +3889,8 @@
 			"input": "canterbury/sum/zopfli15",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 11501,
-			"seconds": 1.898820489877835
+			"bytes": 11510,
+			"seconds": 1.7873355830088258
 		},
 		"canterbury/sum/zopfli15-fast": {
 			"input": "canterbury/sum/zopfli15",
@@ -3899,7 +3899,7 @@
 				"--fast"
 			],
 			"bytes": 11565,
-			"seconds": 0.20264079002663493
+			"seconds": 0.21460597217082977
 		},
 		"canterbury/sum/zopfli30": {
 			"input": "canterbury/sum/gzip9",
@@ -3917,7 +3917,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11501,
-			"seconds": 1.3779068731237203
+			"seconds": 1.3850219319574535
 		},
 		"canterbury/sum/zopfli30-fast": {
 			"input": "canterbury/sum/zopfli30",
@@ -3926,7 +3926,7 @@
 				"--fast"
 			],
 			"bytes": 11551,
-			"seconds": 0.19258377491496503
+			"seconds": 0.20076641789637506
 		},
 		"canterbury/sum/ect5": {
 			"input": "canterbury/sum/gzip9",
@@ -3943,7 +3943,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11609,
-			"seconds": 1.3587465239688754
+			"seconds": 1.3467154488898814
 		},
 		"canterbury/sum/ect5-fast": {
 			"input": "canterbury/sum/ect5",
@@ -3952,7 +3952,7 @@
 				"--fast"
 			],
 			"bytes": 11683,
-			"seconds": 0.19637697702273726
+			"seconds": 0.2066469001583755
 		},
 		"canterbury/sum/ect6": {
 			"input": "canterbury/sum/gzip9",
@@ -3969,7 +3969,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11549,
-			"seconds": 1.7837986499071121
+			"seconds": 1.7887943310197443
 		},
 		"canterbury/sum/ect6-fast": {
 			"input": "canterbury/sum/ect6",
@@ -3978,7 +3978,7 @@
 				"--fast"
 			],
 			"bytes": 11616,
-			"seconds": 0.18817982403561473
+			"seconds": 0.19968706788495183
 		},
 		"canterbury/sum/ect7": {
 			"input": "canterbury/sum/gzip9",
@@ -3995,7 +3995,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11546,
-			"seconds": 1.551746390061453
+			"seconds": 1.5459477789700031
 		},
 		"canterbury/sum/ect7-fast": {
 			"input": "canterbury/sum/ect7",
@@ -4004,7 +4004,7 @@
 				"--fast"
 			],
 			"bytes": 11607,
-			"seconds": 0.21525020990520716
+			"seconds": 0.22239083587192
 		},
 		"canterbury/sum/ect8": {
 			"input": "canterbury/sum/gzip9",
@@ -4021,7 +4021,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11517,
-			"seconds": 1.6159585160203278
+			"seconds": 1.6201976998709142
 		},
 		"canterbury/sum/ect8-fast": {
 			"input": "canterbury/sum/ect8",
@@ -4030,7 +4030,7 @@
 				"--fast"
 			],
 			"bytes": 11570,
-			"seconds": 0.15381361986510456
+			"seconds": 0.1670290760230273
 		},
 		"canterbury/sum/ect9": {
 			"input": "canterbury/sum/gzip9",
@@ -4047,7 +4047,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 11523,
-			"seconds": 1.8073961071204394
+			"seconds": 1.8025835710577667
 		},
 		"canterbury/sum/ect9-fast": {
 			"input": "canterbury/sum/ect9",
@@ -4055,8 +4055,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 11570,
-			"seconds": 0.1552387960255146
+			"bytes": 11569,
+			"seconds": 0.1719451758544892
 		},
 		"canterbury/xargs.1/zopfli5": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4074,7 +4074,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1701,
-			"seconds": 0.06463079480454326
+			"seconds": 0.06044396315701306
 		},
 		"canterbury/xargs.1/zopfli5-fast": {
 			"input": "canterbury/xargs.1/zopfli5",
@@ -4083,7 +4083,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.021568833850324154
+			"seconds": 0.023526520002633333
 		},
 		"canterbury/xargs.1/zopfli15": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4101,7 +4101,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.04066375899128616
+			"seconds": 0.03363958396948874
 		},
 		"canterbury/xargs.1/zopfli15-fast": {
 			"input": "canterbury/xargs.1/zopfli15",
@@ -4110,7 +4110,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.01522216689772904
+			"seconds": 0.016096447128802538
 		},
 		"canterbury/xargs.1/zopfli30": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4128,7 +4128,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.0426054319832474
+			"seconds": 0.03518150304444134
 		},
 		"canterbury/xargs.1/zopfli30-fast": {
 			"input": "canterbury/xargs.1/zopfli30",
@@ -4137,7 +4137,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.015203496906906366
+			"seconds": 0.015881526982411742
 		},
 		"canterbury/xargs.1/ect5": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4154,7 +4154,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1701,
-			"seconds": 0.07202657288871706
+			"seconds": 0.07333122892305255
 		},
 		"canterbury/xargs.1/ect5-fast": {
 			"input": "canterbury/xargs.1/ect5",
@@ -4163,7 +4163,7 @@
 				"--fast"
 			],
 			"bytes": 1705,
-			"seconds": 0.0231060569640249
+			"seconds": 0.023171128937974572
 		},
 		"canterbury/xargs.1/ect6": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4180,7 +4180,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1702,
-			"seconds": 0.04651596304029226
+			"seconds": 0.042139064986258745
 		},
 		"canterbury/xargs.1/ect6-fast": {
 			"input": "canterbury/xargs.1/ect6",
@@ -4189,7 +4189,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.014950885204598308
+			"seconds": 0.016461845953017473
 		},
 		"canterbury/xargs.1/ect7": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4206,7 +4206,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1701,
-			"seconds": 0.06627247994765639
+			"seconds": 0.05818038294091821
 		},
 		"canterbury/xargs.1/ect7-fast": {
 			"input": "canterbury/xargs.1/ect7",
@@ -4215,7 +4215,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.013001089915633202
+			"seconds": 0.013642647070810199
 		},
 		"canterbury/xargs.1/ect8": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4232,7 +4232,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1701,
-			"seconds": 0.06472446699626744
+			"seconds": 0.058691191021353006
 		},
 		"canterbury/xargs.1/ect8-fast": {
 			"input": "canterbury/xargs.1/ect8",
@@ -4241,7 +4241,7 @@
 				"--fast"
 			],
 			"bytes": 1702,
-			"seconds": 0.012808000901713967
+			"seconds": 0.01394407614134252
 		},
 		"canterbury/xargs.1/ect9": {
 			"input": "canterbury/xargs.1/gzip9",
@@ -4258,7 +4258,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 1700,
-			"seconds": 0.05011155200190842
+			"seconds": 0.04846204910427332
 		},
 		"canterbury/xargs.1/ect9-fast": {
 			"input": "canterbury/xargs.1/ect9",
@@ -4267,7 +4267,7 @@
 				"--fast"
 			],
 			"bytes": 1700,
-			"seconds": 0.023709347005933523
+			"seconds": 0.024071368854492903
 		},
 		"enwik8/enwik8/zopfli5": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4284,8 +4284,8 @@
 			"input": "enwik8/enwik8/zopfli5",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34947896,
-			"seconds": 196.31608268991113
+			"bytes": 34947895,
+			"seconds": 182.33484796597622
 		},
 		"enwik8/enwik8/zopfli5-fast": {
 			"input": "enwik8/enwik8/zopfli5",
@@ -4293,8 +4293,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 34978079,
-			"seconds": 31.966129462001845
+			"bytes": 34978077,
+			"seconds": 34.859182339860126
 		},
 		"enwik8/enwik8/zopfli15": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4311,8 +4311,8 @@
 			"input": "enwik8/enwik8/zopfli15",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34937279,
-			"seconds": 194.52839075797237
+			"bytes": 34937278,
+			"seconds": 180.60178302996792
 		},
 		"enwik8/enwik8/zopfli15-fast": {
 			"input": "enwik8/enwik8/zopfli15",
@@ -4320,8 +4320,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 34961959,
-			"seconds": 30.69028256298043
+			"bytes": 34961958,
+			"seconds": 33.802864607889205
 		},
 		"enwik8/enwik8/zopfli30": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4338,8 +4338,8 @@
 			"input": "enwik8/enwik8/zopfli30",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34934547,
-			"seconds": 193.40575429913588
+			"bytes": 34934546,
+			"seconds": 180.7517827199772
 		},
 		"enwik8/enwik8/zopfli30-fast": {
 			"input": "enwik8/enwik8/zopfli30",
@@ -4347,8 +4347,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 34957424,
-			"seconds": 30.905905610881746
+			"bytes": 34957423,
+			"seconds": 34.033187430817634
 		},
 		"enwik8/enwik8/ect5": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4364,8 +4364,8 @@
 			"input": "enwik8/enwik8/ect5",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34938802,
-			"seconds": 82.18601346202195
+			"bytes": 34938804,
+			"seconds": 78.74897648603655
 		},
 		"enwik8/enwik8/ect5-fast": {
 			"input": "enwik8/enwik8/ect5",
@@ -4374,7 +4374,7 @@
 				"--fast"
 			],
 			"bytes": 34942030,
-			"seconds": 26.78953021694906
+			"seconds": 29.076556151965633
 		},
 		"enwik8/enwik8/ect6": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4391,7 +4391,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 34940876,
-			"seconds": 91.98428205098026
+			"seconds": 88.77269752789289
 		},
 		"enwik8/enwik8/ect6-fast": {
 			"input": "enwik8/enwik8/ect6",
@@ -4399,8 +4399,8 @@
 			"flags": [
 				"--fast"
 			],
-			"bytes": 34943044,
-			"seconds": 26.27988723781891
+			"bytes": 34943042,
+			"seconds": 28.622195806121454
 		},
 		"enwik8/enwik8/ect7": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4417,7 +4417,7 @@
 			"tool": "unflate",
 			"flags": [],
 			"bytes": 34939823,
-			"seconds": 91.42677327408455
+			"seconds": 88.01065747090615
 		},
 		"enwik8/enwik8/ect7-fast": {
 			"input": "enwik8/enwik8/ect7",
@@ -4426,7 +4426,7 @@
 				"--fast"
 			],
 			"bytes": 34941480,
-			"seconds": 26.36280391481705
+			"seconds": 28.67080626799725
 		},
 		"enwik8/enwik8/ect8": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4442,8 +4442,8 @@
 			"input": "enwik8/enwik8/ect8",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34938773,
-			"seconds": 88.86518065212294
+			"bytes": 34938772,
+			"seconds": 85.97419784218073
 		},
 		"enwik8/enwik8/ect8-fast": {
 			"input": "enwik8/enwik8/ect8",
@@ -4452,7 +4452,7 @@
 				"--fast"
 			],
 			"bytes": 34940309,
-			"seconds": 26.368231233907863
+			"seconds": 28.774723825976253
 		},
 		"enwik8/enwik8/ect9": {
 			"input": "enwik8/enwik8/gzip9",
@@ -4468,8 +4468,8 @@
 			"input": "enwik8/enwik8/ect9",
 			"tool": "unflate",
 			"flags": [],
-			"bytes": 34935457,
-			"seconds": 90.46166519005783
+			"bytes": 34935456,
+			"seconds": 88.38836385891773
 		},
 		"enwik8/enwik8/ect9-fast": {
 			"input": "enwik8/enwik8/ect9",
@@ -4478,7 +4478,7 @@
 				"--fast"
 			],
 			"bytes": 34936957,
-			"seconds": 26.69792328798212
+			"seconds": 29.458418847061694
 		},
 		"canterbury/grammar.lsp/ect9-defluff": {
 			"input": "canterbury/grammar.lsp/ect9",
@@ -15747,5 +15747,15 @@
 			"best": "canterbury/xargs.1/ect8",
 			"seconds": 0.1168912157882005
 		}
+	},
+	"remeasured": {
+		"unflate": "unflate 204597ed2b85c4c9c5bdfbc681843542efb74b6d (clean)",
+		"unflate_sha256": "e1dcefd74a82d03bcd803f46eacf3479b1025a7e634e9788dfb5ef04cfb4b09c",
+		"environment": {
+			"cpu": "AMD Ryzen 9 5950X 16-Core Processor",
+			"python": "3.14.10",
+			"zlib": "1.4"
+		},
+		"runs": 336
 	}
 }

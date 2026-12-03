@@ -50,9 +50,13 @@ the same saved baselines.
 ECT levels 5–9 and Zopfli iteration counts 5, 15 and 30 were measured after the
 initial sweep, using the same binaries, saved gzip seeds and wall-time scope.
 The JSON note records the external thermal governor used for both sweeps.
-The measured unflate binary predates this repository's first commit and reports
-`unflate unknown (dirty)`. These measurements therefore have no recorded source
-revision; they are retained as initial results, not attributed to a later commit.
+The 336 unflate and `--fast` runs were measured again on 2026-12-02 from the
+saved baselines, with the same wall-time scope and thermal governor; no pause
+occurred. The compressor and legacy-tool runs keep their 2026-10-16 measurements.
+The measured binary was built with Zig 0.17.1 from the private research
+repository, whose production sources this repository copies verbatim; it reports
+that repository's revision. The JSON's `remeasured` entry records the binary's
+identity and SHA-256 and the environment of the second sweep.
 Run `zig build test` for native contracts, `python3 test_cli.py` for CLI and
 container checks against the built binary, and `python3 test_evaluate.py` for
 the evaluator's adapters and archive handling. The CLI tests construct their
