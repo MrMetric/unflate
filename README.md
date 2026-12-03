@@ -9,6 +9,8 @@ GPT-6 Astra wrote that paragraph. It's accurate, though. And, yes, the code was
 written by AIs. I did attempt to make it not a total disaster, though, and you
 won't get these results from a lazy oneshot prompt. Code is cheap. Show me the tests. :^)
 
+My motivation is the widespread use of old tools like [DeflOpt.exe](https://web.archive.org/web/20140209022101/www.walbeehm.com/download/) and [defluff](https://encode.su/threads/1214-defluff-a-deflate-huffman-optimizer), which used to have no real alternatives despite both of them sucking. In the AI era, there are now several better options, and unflate is among them.
+
 Headline results:
  * almost always smaller output than running defluff and DeflOpt.exe repeatedly
  * way slower than either of them
