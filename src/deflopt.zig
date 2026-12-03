@@ -2,7 +2,7 @@
 //! Container framing and file policy live in the format modules.
 
 const std = @import("std");
-const Crc32 = @import("zig_compat.zig").Crc32;
+const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
 const common = @import("deflcommon.zig");
 const deflasm = @import("deflasm.zig");
 const reparse = @import("deflreparse.zig");

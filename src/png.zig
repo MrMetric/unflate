@@ -1,7 +1,7 @@
 //! PNG/APNG framing, metadata policy and embedded zlib streams.
 
 const std = @import("std");
-const Crc32 = @import("zig_compat.zig").Crc32;
+const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
 const deflate = @import("deflopt.zig");
 const zlib = @import("zlib.zig");
 const byteio = @import("byteio.zig");

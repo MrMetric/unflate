@@ -16,7 +16,7 @@ Headline results:
  * works great even after using things like [oxipng](https://github.com/oxipng/oxipng), zopfli, [ECT](https://github.com/fhanau/Efficient-Compression-Tool), [Turtledeflate](https://github.com/rwillenbacher/turtledeflate)
  * doesn't strip metadata, keeps file mtimes, even keeps the same inode :)
 
-Building it needs Zig 0.16.0 (not 0.17.0). I use Arch btw, and that's what's in the repos.
+Building it needs Zig 0.17.1, or *maybe* 0.17.0. Older versions definitely won't work.
 ```sh
 zig build
 ./zig-out/bin/unflate image.png archive.gz library.jar

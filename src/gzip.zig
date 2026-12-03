@@ -1,7 +1,7 @@
 //! Gzip members, header integrity and BGZF preservation.
 
 const std = @import("std");
-const Crc32 = @import("zig_compat.zig").Crc32;
+const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
 const deflate = @import("deflopt.zig");
 const byteio = @import("byteio.zig");
 const rdint_le = byteio.rdint_le;
