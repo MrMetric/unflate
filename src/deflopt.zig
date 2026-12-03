@@ -3254,7 +3254,7 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 	defer arena.deinit();
 	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer scratch.deinit();
-	var memo: ?OptimizerMemo = if (options.reparse and options.memo == null)
+	var memo: ?OptimizerMemo = if (options.memo == null)
 		OptimizerMemo.init(std.heap.page_allocator, 8192) catch |err| switch (err) {
 			error.InvalidCapacity => unreachable,
 			error.OutOfMemory => return error.OutOfMemory,
