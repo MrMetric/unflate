@@ -35,6 +35,31 @@ const MAX_NEAR_TIES: usize = 8;
 const SCRATCH_RETAIN_LIMIT: usize = 8 << 20;
 const SCRATCH_RESET: std.heap.ArenaAllocator.ResetMode = .{ .retain_with_limit = SCRATCH_RETAIN_LIMIT };
 
+/// Scratch for cost-only header builds in the leaf routines that reset it
+/// after every build (`optDynamic`, `polishLengthsFromFreqs`,
+/// `paddedHeaderOf`). One arena per thread, kept for the thread's life: an
+/// arena made and destroyed per call was a mmap, a munmap and fresh page
+/// faults each time, several per evaluated configuration (305,000 pairs and
+/// 3.3 s of system time in a 29 s run on kennedy.xls after ECT). The users do
+/// not nest; `acquire` panics if that changes, since a nested user's reset
+/// would free the outer one's data.
+const LeafScratch = struct {
+	const retain: std.heap.ArenaAllocator.ResetMode = .{ .retain_with_limit = 256 << 10 };
+	threadlocal var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+	threadlocal var busy: bool = false;
+
+	fn acquire() *std.heap.ArenaAllocator {
+		if (busy) @panic("leaf scratch users nested");
+		busy = true;
+		return &arena;
+	}
+
+	fn release() void {
+		_ = arena.reset(retain);
+		busy = false;
+	}
+};
+
 const fixed_ll_bits = common.fixed_ll_lengths;
 
 test "distance floor: built trees carry the configured codewords, inherited ones pass through" {
@@ -664,8 +689,8 @@ fn optDynamic(
 
 	// Reset temporary Huffman and CL-builder allocations after each cost
 	// evaluation. Branch-and-bound can evaluate up to 2^8 subsets per round.
-	var cost_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer cost_scratch.deinit();
+	const cost_scratch = LeafScratch.acquire();
+	defer LeafScratch.release();
 
 	var ll_freq: [286]u32 = base_ll_freq;
 	var dist_freq: [30]u32 = @splat(0);
@@ -2056,10 +2081,10 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 
 	// Cost-only CL builds use scratch reset after each call. Materialization
 	// belongs to polishedOf or optimizeBlockCfg.
-	var cost_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer cost_scratch.deinit();
+	const cost_scratch = LeafScratch.acquire();
+	defer LeafScratch.release();
 
-	var built = try buildClCost(p, &cost_scratch, ll, dist);
+	var built = try buildClCost(p, cost_scratch, ll, dist);
 	var best_total = built.header_bits;
 	var clc = try polishClCosts(&built.cl_lengths);
 	var best_ll: ?[]u8 = null;
@@ -2084,7 +2109,7 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 			cur_dp += res.dp;
 			improved = improved or res.improved;
 		}
-		built = try buildClCost(p, &cost_scratch, ll, dist);
+		built = try buildClCost(p, cost_scratch, ll, dist);
 		const ex = built.header_bits;
 		clc = try polishClCosts(&built.cl_lengths);
 		if (ex + cur_dp < best_total) {
@@ -2124,7 +2149,7 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 			}
 			const tl = trim(ll, common.EOB + 1);
 			const td = trim(dist, 1);
-			built = try buildClCost(p, &cost_scratch, tl, td);
+			built = try buildClCost(p, cost_scratch, tl, td);
 			const ex = built.header_bits;
 			clc = try polishClCosts(&built.cl_lengths);
 			if (ex + cur_dp < best_total) {
@@ -2134,7 +2159,7 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 			}
 			if (!improved) break;
 		}
-		const found = (try polishExactPass(p, alloc, &cost_scratch, ll, dist, llf, df, cur_dp)) orelse break;
+		const found = (try polishExactPass(p, alloc, cost_scratch, ll, dist, llf, df, cur_dp)) orelse break;
 		if (found.is_ll) {
 			@memcpy(ll, found.sv);
 		} else {
@@ -2245,8 +2270,8 @@ fn paddedHeaderOf(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?Huff {
 	if (minimum == lengths.len) return null;
 	var best_bits = try encoding.headerBitCost(h);
 	var best: ?Huff = null;
-	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer scratch.deinit();
+	const scratch = LeafScratch.acquire();
+	defer LeafScratch.release();
 	for (minimum..lengths.len + 1) |span| {
 		if (span == h.ll_lengths.len) continue;
 		_ = scratch.reset(SCRATCH_RESET);

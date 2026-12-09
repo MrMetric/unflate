@@ -452,54 +452,9 @@ const CL_UNUSED_COST: i64 = 7;
 /// combined literal/length and distance sequence (286 + 30 lengths).
 pub const MAX_CL_SEQ = MAX_LEAVES + 30;
 
-/// Direct-mapped memo for the pure (costs, sequence) DP. Header construction
-/// and polishing revisit these inputs; full key comparison makes collisions misses.
-const DpMemoEntry = struct {
-	costs: [19]u8,
-	seq_len: u16,
-	n_entries: u16,
-	seq: [MAX_CL_SEQ]u8,
-	entries: [MAX_CL_SEQ]ClEntry,
-};
-threadlocal var dp_memo_used: [1024]bool = @splat(false);
-threadlocal var dp_memo: [1024]DpMemoEntry = undefined;
-
-fn dpMemoSlot(seq: []const u8, costs: *const [19]u8) usize {
-	var h = std.hash.Wyhash.init(0);
-	h.update(costs);
-	h.update(seq);
-	return @intCast(h.final() & 1023);
-}
-
-fn dpClSection(
-	alloc: std.mem.Allocator,
-	seq: []const u8,
-	costs: *const [19]u8,
-	entries: *std.ArrayList(ClEntry),
-) !void {
-	const slot = dpMemoSlot(seq, costs);
-	const m = &dp_memo[slot];
-	if (dp_memo_used[slot] and m.seq_len == seq.len and
-		std.mem.eql(u8, &m.costs, costs) and
-		std.mem.eql(u8, m.seq[0..seq.len], seq))
-	{
-		try entries.appendSlice(alloc, m.entries[0..m.n_entries]);
-		return;
-	}
-	const start = entries.items.len;
-	try dpClSectionCompute(alloc, seq, costs, entries);
-	const produced = entries.items[start..];
-	m.costs = costs.*;
-	m.seq_len = @intCast(seq.len);
-	@memcpy(m.seq[0..seq.len], seq);
-	m.n_entries = @intCast(produced.len);
-	@memcpy(m.entries[0..produced.len], produced);
-	dp_memo_used[slot] = true;
-}
-
 /// Reconstruct the same fixed-price DP optimum one maximal run at a time.
 /// Tables retain the original literal/16/17/18 and ascending-count tie order.
-fn dpClSectionCompute(alloc: std.mem.Allocator, seq: []const u8, costs: *const [19]u8, entries: *std.ArrayList(ClEntry)) !void {
+fn dpClSection(alloc: std.mem.Allocator, seq: []const u8, costs: *const [19]u8, entries: *std.ArrayList(ClEntry)) !void {
 	std.debug.assert(seq.len <= MAX_CL_SEQ);
 	var price: [19]u8 = undefined;
 	for (costs, &price) |c, *p| p.* = if (c != 0) c else @intCast(CL_UNUSED_COST);
@@ -537,7 +492,7 @@ test "CL run reconstruction: exact entries and tie order match sequence DP" {
 			try left.append(std.testing.allocator, .{ .kind = .sep, .val = 0 });
 			try right.append(std.testing.allocator, .{ .kind = .sep, .val = 0 });
 			try dpClSectionReference(std.testing.allocator, seq, costs, left);
-			try dpClSectionCompute(std.testing.allocator, seq, costs, right);
+			try dpClSection(std.testing.allocator, seq, costs, right);
 			try std.testing.expectEqualDeep(left.items, right.items);
 		}
 	};
@@ -800,6 +755,9 @@ const HeaderSeed = enum {
 	greedy, no_rep16, literal, no_rep1718,
 
 	fn append(self: HeaderSeed, a: A, lengths: []const u8, entries: *std.ArrayList(ClEntry)) !void {
+		// No seed emits more than one entry per length; reserve once so the
+		// list does not grow by reallocation, entry by entry.
+		try entries.ensureUnusedCapacity(a, lengths.len + 1);
 		return switch (self) {
 			.greedy => genClEntries(a, lengths, entries),
 			.no_rep16 => genClNorep16(a, lengths, entries),
@@ -846,7 +804,139 @@ fn buildClImpl(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []const u
 	return buildClUncached(builder, alloc, ll_lengths, dist_lengths, mode);
 }
 
+/// The DP rounds of one header build. A round's entries depend only on its
+/// prices, and the code lengths drawn from those entries only on their symbol
+/// counts, so a price vector met again (seeds converge on the same few within a
+/// build) repeats its whole candidate. Reusing the first result changes nothing:
+/// a repeated candidate costs what it did, and only a strictly cheaper one
+/// replaces the best.
+const Rounds = struct {
+	const Round = struct {
+		prices: [19]u8,
+		entries: std.ArrayList(ClEntry),
+		freq: [19]u32,
+		/// Lengths and header bits by the frequency rule, then by package-merge.
+		fitted: [2]?Fit = .{ null, null },
+	};
+	const Fit = struct { lengths: [19]u8, bits: i64 };
+	const Rule = enum { frequency, package_merge };
+
+	/// One sequence, or the literal/length and distance sections apart.
+	sections: [2][]const u8,
+	split: bool,
+	// Non-crossing: at most four seeds of two rounds and six package-merge
+	// rounds. Crossing: four seeds of three rounds.
+	items: [14]Round = undefined,
+	len: usize = 0,
+
+	fn at(self: *Rounds, alloc: std.mem.Allocator, prices: *const [19]u8) !*Round {
+		for (self.items[0..self.len]) |*round| {
+			if (std.mem.eql(u8, &round.prices, prices)) return round;
+		}
+		var entries: std.ArrayList(ClEntry) = .empty;
+		try dpClSection(alloc, self.sections[0], prices, &entries);
+		if (self.split) {
+			try entries.append(alloc, .{ .kind = .sep, .val = 0 });
+			try dpClSection(alloc, self.sections[1], prices, &entries);
+		}
+		const round = &self.items[self.len];
+		self.len += 1;
+		round.* = .{ .prices = prices.*, .entries = entries, .freq = clFreqOf(entries.items) };
+		return round;
+	}
+
+	fn fit(round: *Round, rule: Rule) !Fit {
+		const slot = &round.fitted[@intFromEnum(rule)];
+		if (slot.* == null) slot.* = try fitFreq(&round.freq, rule);
+		return slot.*.?;
+	}
+
+	fn fitFreq(freq: *const [19]u32, rule: Rule) !Fit {
+		var lengths: [19]u8 = @splat(0);
+		switch (rule) {
+			.frequency => freqToLengths(freq, 7, &lengths),
+			.package_merge => lengths = packageMergeCl(freq),
+		}
+		return .{ .lengths = lengths, .bits = try clHeaderBitsOfFreq(&lengths, freq) };
+	}
+};
+
 fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []const u8, dist_lengths: []const u8, mode: Header) !BuiltCl {
+	std.debug.assert(mode != .greedy);
+	var best: ?BuiltCl = null;
+	var apart: Rounds = .{ .sections = .{ ll_lengths, dist_lengths }, .split = true };
+	// Extra seeds participate in final construction, not cheap search estimates.
+	const seeds = std.enums.values(HeaderSeed);
+	const n_seeds: usize = if (mode != .search and builder.extra_seeds) seeds.len else 2;
+	for (seeds[0..n_seeds]) |seed| {
+		var entries: std.ArrayList(ClEntry) = .empty;
+		try seed.append(alloc, ll_lengths, &entries);
+		try entries.append(alloc, .{ .kind = .sep, .val = 0 });
+		try seed.append(alloc, dist_lengths, &entries);
+		const seeded = try Rounds.fitFreq(&clFreqOf(entries.items), .frequency);
+		if (best == null or seeded.bits < best.?.header_bits) {
+			best = .{ .entries = entries, .cl_lengths = seeded.lengths, .header_bits = seeded.bits };
+		}
+		var cur_lengths = seeded.lengths;
+		for (0..2) |_| {
+			const round = try apart.at(alloc, &cur_lengths);
+			const fitted = try Rounds.fit(round, .frequency);
+			if (fitted.bits < best.?.header_bits) {
+				best = .{ .entries = round.entries, .cl_lengths = fitted.lengths, .header_bits = fitted.bits };
+			}
+			cur_lengths = fitted.lengths;
+		}
+	}
+	// Package-merge chain: start with all lengths five, then rebuild from
+	// DP usage counts until a fixed point.
+	if (mode == .search) return best.?;
+	{
+		var cur_lengths: [19]u8 = @splat(0);
+		for (ll_lengths) |v| cur_lengths[v] = 5;
+		for (dist_lengths) |v| cur_lengths[v] = 5;
+		cur_lengths[16] = 5;
+		cur_lengths[17] = 5;
+		cur_lengths[18] = 5;
+		var prev: [19]u8 = @splat(0);
+		var have_prev = false;
+		for (0..6) |_| {
+			const round = try apart.at(alloc, &cur_lengths);
+			const fitted = try Rounds.fit(round, .package_merge);
+			cur_lengths = fitted.lengths;
+			if (fitted.bits < best.?.header_bits) {
+				best = .{ .entries = round.entries, .cl_lengths = fitted.lengths, .header_bits = fitted.bits };
+			}
+			if (have_prev and std.mem.eql(u8, &cur_lengths, &prev)) break;
+			prev = cur_lengths;
+			have_prev = true;
+		}
+	}
+	// RFC 1951 section 3.2.7 permits repeats across the literal/distance
+	// boundary. Assembly derives HLIT/HDIST from the length arrays.
+	if (mode == .crossing) {
+		const combined = try std.mem.concat(alloc, u8, &.{ ll_lengths, dist_lengths });
+		var joined: Rounds = .{ .sections = .{ combined, &.{} }, .split = false };
+		for (seeds) |seed| {
+			var entries: std.ArrayList(ClEntry) = .empty;
+			try seed.append(alloc, combined, &entries);
+			var cur_entries = entries;
+			var cur = try Rounds.fitFreq(&clFreqOf(entries.items), .frequency);
+			for (0..3) |_| {
+				if (cur.bits < best.?.header_bits) {
+					best = .{ .entries = cur_entries, .cl_lengths = cur.lengths, .header_bits = cur.bits };
+				}
+				const round = try joined.at(alloc, &cur.lengths);
+				if (clEntriesEql(cur_entries.items, round.entries.items)) break;
+				cur_entries = round.entries;
+				cur = try Rounds.fit(round, .frequency);
+			}
+		}
+	}
+	return best.?;
+}
+
+// The builder before round reuse: every round recomputed. Test oracle only.
+fn buildClReference(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []const u8, dist_lengths: []const u8, mode: Header) !BuiltCl {
 	std.debug.assert(mode != .greedy);
 	var best: ?BuiltCl = null;
 	// Extra seeds participate in final construction, not cheap search estimates.
@@ -933,6 +1023,69 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 		}
 	}
 	return best.?;
+}
+
+
+test "a reused round keeps one fit per length rule" {
+	// Counts on which the two rules choose different lengths (4,492 and 4,488
+	// header bits): a round reached by both chains must answer each with its own.
+	const freq = [19]u32{ 8, 0, 2, 0, 0, 64, 32, 4, 128, 32, 4, 0, 0, 16, 64, 16, 64, 64, 256 };
+	const by_frequency = try Rounds.fitFreq(&freq, .frequency);
+	const by_package_merge = try Rounds.fitFreq(&freq, .package_merge);
+	try std.testing.expect(!std.mem.eql(u8, &by_frequency.lengths, &by_package_merge.lengths));
+	for ([_][2]Rounds.Rule{ .{ .frequency, .package_merge }, .{ .package_merge, .frequency } }) |order| {
+		var round: Rounds.Round = .{ .prices = @splat(0), .entries = .empty, .freq = freq };
+		for (order ++ order) |rule| {
+			const want = if (rule == .frequency) by_frequency else by_package_merge;
+			try std.testing.expectEqual(want, try Rounds.fit(&round, rule));
+		}
+	}
+}
+
+test "round reuse leaves every built header unchanged" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	var prng = std.Random.DefaultPrng.init(0x90d5);
+	const random = prng.random();
+	var differing_modes: usize = 0;
+	for (0..1500) |trial| {
+		_ = arena.reset(.retain_capacity);
+		const a = arena.allocator();
+		// Literal/length tables of every legal size with runs, zero gaps and
+		// padded tails; distance tables from one length to thirty.
+		var ll: [286]u8 = undefined;
+		const top = random.intRangeAtMost(u8, 1, 15);
+		var i: usize = 0;
+		while (i < ll.len) {
+			const value: u8 = if (random.uintLessThan(u8, 3) == 0) 0 else random.intRangeAtMost(u8, 1, top);
+			const run = @min(ll.len - i, if (random.boolean()) 1 else random.intRangeAtMost(usize, 1, if (value == 0) 150 else 12));
+			@memset(ll[i..][0..run], value);
+			i += run;
+		}
+		ll[256] = random.intRangeAtMost(u8, 1, 15);
+		const ll_len = random.intRangeAtMost(usize, 257, 286);
+		var dist: [30]u8 = undefined;
+		for (&dist) |*len| len.* = if (random.uintLessThan(u8, 3) == 0) 0 else random.intRangeAtMost(u8, 1, top);
+		const leading = random.uintAtMost(usize, 12);
+		@memset(dist[0..@min(leading, dist.len)], 0);
+		const dist_len = random.intRangeAtMost(usize, 1, 30);
+		if (trial % 5 == 0) @memset(ll[ll_len - @min(ll_len - 257, random.uintAtMost(usize, 29)) .. ll_len], 0);
+		var bits: [3]i64 = undefined;
+		for ([_]bool{ false, true }) |extra_seeds| {
+			const builder = Builder{ .extra_seeds = extra_seeds };
+			for ([_]Header{ .search, .full, .crossing }, &bits) |mode, *cost| {
+				const want = try buildClReference(builder, a, ll[0..ll_len], dist[0..dist_len], mode);
+				const got = try buildClUncached(builder, a, ll[0..ll_len], dist[0..dist_len], mode);
+				try std.testing.expectEqual(want.header_bits, got.header_bits);
+				try std.testing.expectEqual(want.cl_lengths, got.cl_lengths);
+				try std.testing.expect(clEntriesEql(want.entries.items, got.entries.items));
+				cost.* = got.header_bits;
+			}
+			if (bits[0] != bits[1] or bits[1] != bits[2]) differing_modes += 1;
+		}
+	}
+	// The three strategies must not all have collapsed to one answer.
+	try std.testing.expect(differing_modes > 300);
 }
 
 fn clEntriesEql(a: []const ClEntry, b: []const ClEntry) bool {
@@ -1233,6 +1386,39 @@ fn fillZeroRunTable(table: *RunTable, l0: u16, c16: u16, c17: u16, c18: u16) voi
 		f[n] = best;
 		table.steps[n] = step;
 	}
+}
+
+test "zero-run tables agree with private fills under concurrent first use" {
+	// Run alone (`--test-filter`), every table is first requested here, by
+	// eight threads at once in different orders; after other tests the pool is
+	// already built and this checks the published tables only.
+	const Worker = struct {
+		fn run(seed: u64, failures: *std.atomic.Value(u32)) void {
+			var prng = std.Random.DefaultPrng.init(seed);
+			var order: [4096]u16 = undefined;
+			for (&order, 0..) |*key, i| key.* = @intCast(i);
+			prng.random().shuffle(u16, &order);
+			var want: RunTable = undefined;
+			for (order) |key| {
+				const l0: u16 = (key & 7) + 1;
+				const r16: u16 = ((key >> 3) & 7) + 1;
+				const r17: u16 = ((key >> 6) & 7) + 1;
+				const r18: u16 = (key >> 9) + 1;
+				const got = zeroRunTable(l0, r16, r17, r18);
+				fillZeroRunTable(&want, l0, r16 + 2, r17 + 3, r18 + 7);
+				var same = std.mem.eql(u16, &want.costs, &got.costs);
+				for (want.steps[1..], got.steps[1..]) |a, b| same = same and a.kind == b.kind and a.count == b.count;
+				if (!same) _ = failures.fetchAdd(1, .monotonic);
+			}
+		}
+	};
+	var failures: std.atomic.Value(u32) = .init(0);
+	var threads: [8]std.Thread = undefined;
+	for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ 0x2e80 + i, &failures });
+	for (threads) |thread| thread.join();
+	try std.testing.expectEqual(0, failures.load(.monotonic));
+	try std.testing.expectEqual(4096, zero_run_built.load(.monotonic));
+	for (&zero_run_slots) |*slot| try std.testing.expect(slot.load(.acquire) >= 2);
 }
 
 test "a zero-run table requested while another thread builds it is computed privately" {
