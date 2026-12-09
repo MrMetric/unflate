@@ -554,6 +554,10 @@ const HELP =
 	\\  --boundary-search / --no-boundary-search  enable / disable
 	\\  --god             boundary search and reparse/feedback continuations until exhaustion
 	\\                    or until memory runs short: its memory grows with the work done
+	\\  --padding WHERE   zero-pad literal tables on every evaluated candidate
+	\\                    (candidates, default) or once on each block's result
+	\\                    (record): faster on blocks with few length symbols;
+	\\                    a few bits smaller on some inputs, larger on others
 	\\  --search-budget N extra continuation steps (default: 0; --slow: 64)
 	\\                    0 disables extra exploration; later options override earlier ones
 	\\  --search-memory M stop a block's extra exploration once its search state exceeds
@@ -646,6 +650,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		} else if (option(&args, "--boundary-slack", "")) |value| {
 			options.stream.boundary_slack = std.fmt.parseInt(u32, value, 10) catch
 				usageExit("error: --boundary-slack expects a non-negative integer, got {s}", .{value});
+		} else if (option(&args, "--padding", "")) |value| {
+			options.stream.padding = std.meta.stringToEnum(deflopt.Padding, value) orelse
+				usageExit("error: --padding expects candidates|record, got {s}", .{value});
 		} else if (option(&args, "--min-dist-codes", "")) |value| {
 			options.stream.min_dist_codes = std.fmt.parseInt(u8, value, 10) catch 255;
 			if (options.stream.min_dist_codes > 2) usageExit("error: --min-dist-codes expects 0, 1 or 2, got {s}", .{value});

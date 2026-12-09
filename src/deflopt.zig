@@ -442,6 +442,8 @@ const Polisher = struct {
 	extra_seeds: bool = false,
 	memo: ?*OptimizerMemo = null,
 	offset: u3 = 0,
+	/// Whether `optimizeBlockCfg` zero-pads its winner (`Options.padding`).
+	pad: bool = true,
 
 	fn encoder(p: Polisher) encoding.Builder {
 		return .{ .floor = p.floor, .extra_seeds = p.extra_seeds,
@@ -2328,20 +2330,22 @@ test "literal table zero-padding saves bits without changing payload codes" {
 		try std.testing.expectEqualSlices(u8, winner.ll_lengths, parsed.ll_lengths);
 		try std.testing.expectEqual(try dynBlockCost(original.body.huff) - 1, try dynBlockCost(parsed));
 	}
-	for ([_]bool{ false, true }) |reparse_on| {
-		const options: Options = .{ .reparse = reparse_on };
+	// Both placements of the search find the padded header on this input.
+	for ([_]Padding{ .candidates, .record }) |padding| for ([_]bool{ false, true }) |reparse_on| {
+		const options: Options = .{ .reparse = reparse_on, .padding = padding };
 		const out = try optimizeDeflateBytes(options, a, source);
 		try std.testing.expect(inflateEql(source, out));
 		try std.testing.expectEqualSlices(u8, out, try optimizeDeflateBytes(options, a, out));
 		if (!reparse_on) {
 			const blocks = try deflasm.parseDeflate(a, out);
 			try std.testing.expectEqual(1, blocks.len);
-			try std.testing.expect(try dynBlockCost(blocks[0].body.huff) < try dynBlockCost(original.body.huff));
+			try std.testing.expectEqual(271, blocks[0].body.huff.ll_lengths.len);
+			try std.testing.expectEqual(try dynBlockCost(original.body.huff) - 1, try dynBlockCost(blocks[0].body.huff));
 		} else {
 			// Default mode produced 220 bytes before the padding search.
 			try std.testing.expect(out.len <= 219);
 		}
-	}
+	};
 }
 
 const JointResult = struct { h: Huff, cost: i64 };
@@ -2457,6 +2461,7 @@ const ProjectionMemo = struct {
 	bound: bool = false,
 	offset: u3 = 0,
 	floor: u8 = 2,
+	pad: bool = true,
 	raw: []const u8 = &.{},
 	prior: []const u8 = &.{},
 	caches: [3]std.StringHashMapUnmanaged([]const u8) = .{ .empty, .empty, .empty },
@@ -2477,7 +2482,7 @@ const ProjectionMemo = struct {
 
 	fn bind(self: *ProjectionMemo, raw: []const u8, prior: []const u8, p: Polisher) !void {
 		std.debug.assert(!p.extra_seeds);
-		if (self.bound and self.offset == p.offset and self.floor == p.floor and std.mem.eql(u8, self.raw, raw) and std.mem.eql(u8, self.prior, prior)) return;
+		if (self.bound and self.offset == p.offset and self.floor == p.floor and self.pad == p.pad and std.mem.eql(u8, self.raw, raw) and std.mem.eql(u8, self.prior, prior)) return;
 		self.bound = false;
 		self.clear();
 		_ = self.inputs.reset(.free_all);
@@ -2485,6 +2490,7 @@ const ProjectionMemo = struct {
 		self.prior = try self.inputs.allocator().dupe(u8, prior);
 		self.offset = p.offset;
 		self.floor = p.floor;
+		self.pad = p.pad;
 		self.bound = true;
 	}
 
@@ -3030,7 +3036,7 @@ const BlockSearch = struct {
 
 	fn project(self: *BlockSearch, id: usize, floor: u8, grade: ExploreRead.Grade) !usize {
 		const a = self.scratch.allocator();
-		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
+		const p = self.polisher(floor);
 		const shared = self.callerProjections(floor);
 		const g = @intFromEnum(grade);
 		if (grade == .full and self.state(id).polished[floor]) {
@@ -3074,7 +3080,7 @@ const BlockSearch = struct {
 	// Evaluation alone does not admit candidates or schedule their continuations.
 	fn evaluate(self: *BlockSearch, normalized: Block, floor: u8, grade: ExploreRead.Grade) !OptResult {
 		const a = self.scratch.allocator();
-		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
+		const p = self.polisher(floor);
 		return switch (grade) {
 			.full => try optimizeBlockFast(p, a, self.sub, self.polish_states, normalized, self.program),
 			.single => blk: {
@@ -3096,7 +3102,7 @@ const BlockSearch = struct {
 
 	fn context(self: *BlockSearch, floor: u8) !ReparseContext {
 		if (self.edges == null) self.edges = try reparse.candidatesOwned(self.program);
-		const p: Polisher = .{ .floor = floor, .memo = self.memo, .offset = self.offset };
+		const p = self.polisher(floor);
 		if (self.callerProjections(floor)) |shared| try shared.bind(self.program.raw(), self.program.prior(), p);
 		return .{ .polisher = p, .read = self.options.explore_read, .stats = self.stats,
 			.graph = self.edges.?, .search = self };
@@ -3129,7 +3135,7 @@ const BlockSearch = struct {
 			.repair => |id| {
 				if (!self.claim(.{ .state = id, .floor = self.options.min_dist_codes }, .repair)) return false;
 				std.debug.assert(!self.state(id).eligible);
-				const repaired = try repairDistFloor(.{ .floor = self.options.min_dist_codes, .memo = self.memo, .offset = self.offset }, sa, try self.block(id));
+				const repaired = try repairDistFloor(self.polisher(self.options.min_dist_codes), sa, try self.block(id));
 				const repaired_id = try self.record(try blockBytes(sa, repaired));
 				std.debug.assert(self.state(repaired_id).eligible);
 				try queue.append(.{ .polish = .{ .state = repaired_id, .floor = self.options.min_dist_codes } });
@@ -3219,6 +3225,37 @@ const BlockSearch = struct {
 		self.measure(job);
 	}
 
+	fn polisher(self: *const BlockSearch, floor: u8) Polisher {
+		return .{ .floor = floor, .memo = self.memo, .offset = self.offset, .pad = self.options.padding == .candidates };
+	}
+
+	/// `Options.padding == .record`: zero-pad the record's literal table; true
+	/// if that produced a new record. Padding changes no codeword, so this
+	/// mode keeps it out of the search's working states, where a padded,
+	/// cheaper intermediate displaces routes to smaller results and the span
+	/// search runs on every evaluated configuration (ticket dc338c43a3).
+	fn pad(self: *BlockSearch) !bool {
+		const sa = self.scratch.allocator();
+		const record_block = try self.block(self.best);
+		if (record_block.body != .huff or record_block.body.huff.is_fixed) return false;
+		var huff = record_block.body.huff;
+		var found = false;
+		// Both header seed sets, as the classic and T24 configurations would.
+		for ([_]bool{ false, true }) |extra_seeds| {
+			var p = self.polisher(self.options.min_dist_codes);
+			p.extra_seeds = extra_seeds;
+			if (try paddedHeaderOf(p, sa, huff)) |padded| {
+				huff = padded;
+				found = true;
+			}
+		}
+		if (!found) return false;
+		const before = self.best;
+		const id = try self.record(try blockBytes(sa, .{ .is_last = record_block.is_last, .body = .{ .huff = huff } }));
+		if (self.best != id or self.bits(id) >= self.bits(before)) @panic("padded record is not an improvement");
+		return true;
+	}
+
 	fn start(self: *BlockSearch, id: usize, parent: ?*Agenda) !void {
 		const fresh = try self.a.create(Agenda);
 		fresh.* = .{ .parent = parent, .seed = id, .incumbent = id, .feedback_start = self.feedback_jobs.items.len };
@@ -3258,6 +3295,11 @@ const BlockSearch = struct {
 					self.stats.frontier_steps += 1;
 				}
 			} else {
+				// Before the first agenda retires, pad the record. A padded record
+				// then gets its own agenda at the top of the loop, as any other:
+				// a second call starting from the padded block can find more, and
+				// the output must be a fixed point of this one.
+				if (self.options.padding == .record and live.parent == null and try self.pad()) continue;
 				self.work_limit = self.work_limit or !live.pending.empty();
 				// Child agendas append their jobs while the parent is suspended.
 				self.releaseFeedback(live.feedback_start);
@@ -3659,12 +3701,12 @@ fn optimizeBlockCfg(p: Polisher, alloc: std.mem.Allocator, block: Block, pc: Pre
 					cur_best = cc;
 				}
 			}
-			if (try paddedHeaderOf(p, alloc, result.block.body.huff)) |cb| {
+			if (p.pad) if (try paddedHeaderOf(p, alloc, result.block.body.huff)) |cb| {
 				const cc = try dynBlockCost(cb);
 				std.debug.assert(cc < cur_best);
 				result.block = .{ .is_last = block.is_last, .body = .{ .huff = cb } };
 				cur_best = cc;
-			}
+			};
 		},
 		.stored => {},
 	}
@@ -4273,8 +4315,21 @@ pub const MemoryPressure = struct {
 	}
 };
 
+/// Where the zero-padding search of the literal table runs.
+pub const Padding = enum {
+	/// On the winner of every evaluated configuration; padded forms are
+	/// working states and their costs decide between configurations.
+	candidates,
+	/// Once, on the block search's record before it finishes, followed by a
+	/// search from the padded record. Other candidates are never padded.
+	record,
+};
+
 /// Search policy and optional caller-owned work storage. Neither is global.
 pub const Options = struct {
+	/// Neither placement dominates in size; `record` is faster on blocks that
+	/// use few length symbols (spec, "Advertised literal/length span").
+	padding: Padding = .candidates,
 	/// Additional work steps per starting point; null runs to exhaustion.
 	search_budget: ?usize = 0,
 	/// Bytes one block's search may retain (`ExploreStats.peak_search_bytes`)
