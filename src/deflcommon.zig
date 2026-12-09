@@ -133,21 +133,23 @@ pub const BitWriter = struct {
 		self.buf |= @as(u64, v & ((@as(u64, 1) << @intCast(n)) - 1)) << @intCast(self.cnt);
 		self.cnt += @intCast(n);
 		self.nbits += n;
-		while (self.cnt >= 8) {
-			try self.out.append(self.alloc, @intCast(self.buf & 0xff));
-			self.buf >>= 8;
-			self.cnt -= 8;
-		}
+		if (self.cnt < 8) return;
+		// Fewer than 8 bits were pending and n <= 32, so at most four whole
+		// bytes are ready. Store the buffer's low eight bytes into reserved
+		// capacity and keep the complete ones.
+		try self.out.ensureUnusedCapacity(self.alloc, 8);
+		const whole: usize = self.cnt >> 3;
+		std.mem.writeInt(u64, self.out.unusedCapacitySlice()[0..8], self.buf, .little);
+		self.out.items.len += whole;
+		self.buf >>= @intCast(whole * 8);
+		self.cnt &= 7;
 	}
 
 	/// Write a Huffman code of `len` bits, MSB-first (code's high bit emitted
 	/// first into the LSB-first stream). Matches deflasm canonical assembly.
 	pub fn writeCode(self: *BitWriter, code: u32, len: u32) !void {
-		var i: u32 = len;
-		while (i > 0) {
-			i -= 1;
-			try self.writeBits((code >> @intCast(i)) & 1, 1);
-		}
+		if (len == 0) return;
+		try self.writeBits(@bitReverse(code) >> @intCast(32 - len), len);
 	}
 
 	/// Pad with zero bits to the next byte boundary.
@@ -169,6 +171,63 @@ pub const BitWriter = struct {
 		return self.nbits;
 	}
 };
+
+test "BitWriter matches a bit-at-a-time reference" {
+	const Reference = struct {
+		bytes: std.ArrayList(u8) = .empty,
+		pending: u8 = 0,
+		count: u4 = 0,
+		fn bit(self: *@This(), a: std.mem.Allocator, b: u1) !void {
+			self.pending |= @as(u8, b) << @intCast(self.count);
+			self.count += 1;
+			if (self.count == 8) {
+				try self.bytes.append(a, self.pending);
+				self.pending = 0;
+				self.count = 0;
+			}
+		}
+	};
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0xb175);
+	const random = prng.random();
+	for (0..200) |_| {
+		var out: std.ArrayList(u8) = .empty;
+		var w = BitWriter.init(&out, a);
+		var ref: Reference = .{};
+		var total: usize = 0;
+		for (0..random.uintLessThan(usize, 400)) |_| {
+			const n = random.uintAtMost(u32, 32);
+			const v = random.int(u32);
+			if (random.boolean()) {
+				// Bits above n are ignored by both forms.
+				try w.writeBits(v, n);
+				for (0..n) |i| try ref.bit(a, @truncate(v >> @intCast(i)));
+			} else {
+				try w.writeCode(v, n);
+				var i = n;
+				while (i > 0) {
+					i -= 1;
+					try ref.bit(a, @truncate(v >> @intCast(i)));
+				}
+			}
+			total += n;
+			if (random.uintLessThan(u8, 16) == 0) {
+				try w.alignByte();
+				while (ref.count != 0) : (total += 1) try ref.bit(a, 0);
+				const bytes = [_]u8{ random.int(u8), random.int(u8), random.int(u8) };
+				try w.writeBytes(&bytes);
+				try ref.bytes.appendSlice(a, &bytes);
+				total += 24;
+			}
+			try std.testing.expectEqual(total, w.totalBits());
+			try std.testing.expectEqualSlices(u8, ref.bytes.items, out.items);
+			try std.testing.expectEqual(ref.count, w.cnt);
+			try std.testing.expectEqual(ref.pending, @as(u8, @truncate(w.buf)));
+		}
+	}
+}
 
 // ── canonical Huffman decoder ───────────────────────────────────────────────
 

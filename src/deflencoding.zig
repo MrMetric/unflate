@@ -369,20 +369,79 @@ pub fn hclenOf(cl_lengths: []const u8) usize {
 }
 
 fn clFreqOf(entries: []const ClEntry) [19]u32 {
-	var cl_freq: [19]u32 = @splat(0);
-	for (entries) |e| switch (e.kind) {
-		.lit => cl_freq[e.val] += 1,
-		.rep16 => cl_freq[16] += 1,
-		.rep17 => cl_freq[17] += 1,
-		.rep18 => cl_freq[18] += 1,
-		.sep => {},
+	// Branch-free: a repeat's symbol is 15 plus its kind, and separators count
+	// into a twentieth bin that is dropped. This loop runs once per header
+	// candidate, and a switch here mispredicted on every change of kind.
+	comptime std.debug.assert(@intFromEnum(deflasm.ClKind.rep16) == 1 and @intFromEnum(deflasm.ClKind.rep17) == 2 and
+		@intFromEnum(deflasm.ClKind.rep18) == 3 and @intFromEnum(deflasm.ClKind.sep) == 4);
+	var bins: [20]u32 = @splat(0);
+	for (entries) |e| {
+		const symbol: usize = if (e.kind == .lit) e.val else 15 + @as(usize, @intFromEnum(e.kind));
+		bins[symbol] += 1;
+	}
+	return bins[0..19].*;
+}
+
+test "CL symbol counts by kind" {
+	const entries = [_]ClEntry{
+		.{ .kind = .lit, .val = 0 }, .{ .kind = .lit, .val = 15 }, .{ .kind = .rep16, .val = 3 },
+		.{ .kind = .sep, .val = 0 }, .{ .kind = .rep17, .val = 10 }, .{ .kind = .rep18, .val = 138 },
+		.{ .kind = .rep18, .val = 11 }, .{ .kind = .lit, .val = 15 }, .{ .kind = .sep, .val = 0 },
 	};
-	return cl_freq;
+	var want: [19]u32 = @splat(0);
+	want[0] = 1;
+	want[15] = 2;
+	want[16] = 1;
+	want[17] = 1;
+	want[18] = 2;
+	try std.testing.expectEqual(want, clFreqOf(&entries));
 }
 
 pub fn clHeaderBits(cl_lengths: *const [19]u8, entries: []const ClEntry) !i64 {
 	const cl_enc = common.HuffEnc(19).build(cl_lengths) orelse return error.Malformed;
 	return @as(i64, @intCast(17 + hclenOf(cl_lengths) * 3)) + clEntriesBits(&cl_enc, entries);
+}
+
+/// `clHeaderBits` of any entries with these symbol counts (`clFreqOf`), without
+/// walking them: every entry of a symbol costs that symbol's length plus its
+/// fixed extra bits. Rejects an over-complete code as `HuffEnc.build` does.
+fn clHeaderBitsOfFreq(cl_lengths: *const [19]u8, freq: *const [19]u32) !i64 {
+	var occupied: u32 = 0;
+	var bits: i64 = @intCast(17 + hclenOf(cl_lengths) * 3);
+	for (cl_lengths, freq) |len, count| {
+		if (len != 0) occupied += @as(u32, 1) << @intCast(15 - len);
+		bits += @as(i64, count) * len;
+	}
+	if (occupied > 1 << 15) return error.Malformed;
+	return bits + @as(i64, freq[16]) * 2 + @as(i64, freq[17]) * 3 + @as(i64, freq[18]) * 7;
+}
+
+test "header bits from symbol counts equal the walk over entries" {
+	var prng = std.Random.DefaultPrng.init(0xc1b175);
+	const random = prng.random();
+	var malformed: usize = 0;
+	for (0..20000) |_| {
+		var lengths: [19]u8 = undefined;
+		// Mostly valid codes, with absent symbols and some over-complete ones.
+		for (&lengths) |*len| len.* = if (random.uintLessThan(u8, 4) == 0) 0 else random.intRangeAtMost(u8, 1, 7);
+		var storage: [64]ClEntry = undefined;
+		const entries = storage[0..random.uintAtMost(usize, storage.len)];
+		for (entries) |*e| e.* = switch (random.uintLessThan(u8, 6)) {
+			0 => .{ .kind = .rep16, .val = random.intRangeAtMost(u8, 3, 6) },
+			1 => .{ .kind = .rep17, .val = random.intRangeAtMost(u8, 3, 10) },
+			2 => .{ .kind = .rep18, .val = random.intRangeAtMost(u8, 11, 138) },
+			3 => .{ .kind = .sep, .val = 0 },
+			else => .{ .kind = .lit, .val = random.uintAtMost(u8, 15) },
+		};
+		const freq = clFreqOf(entries);
+		if (clHeaderBits(&lengths, entries)) |want| {
+			try std.testing.expectEqual(want, try clHeaderBitsOfFreq(&lengths, &freq));
+		} else |_| {
+			malformed += 1;
+			try std.testing.expectError(error.Malformed, clHeaderBitsOfFreq(&lengths, &freq));
+		}
+	}
+	try std.testing.expect(malformed > 100 and malformed < 19900);
 }
 
 // Cost charged in dpClSection for a CL symbol absent from the current tree.
@@ -801,7 +860,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 		var cur_freq = clFreqOf(entries.items);
 		var cur_lengths: [19]u8 = @splat(0);
 		freqToLengths(&cur_freq, 7, &cur_lengths);
-		const seed_cost = try clHeaderBits(&cur_lengths, entries.items);
+		const seed_cost = try clHeaderBitsOfFreq(&cur_lengths, &cur_freq);
 		if (best == null or seed_cost < best.?.header_bits) {
 			best = .{ .entries = entries, .cl_lengths = cur_lengths, .header_bits = seed_cost };
 		}
@@ -813,7 +872,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 			cur_freq = clFreqOf(e2.items);
 			cur_lengths = @splat(0);
 			freqToLengths(&cur_freq, 7, &cur_lengths);
-			const cost = try clHeaderBits(&cur_lengths, e2.items);
+			const cost = try clHeaderBitsOfFreq(&cur_lengths, &cur_freq);
 			if (cost < best.?.header_bits) {
 				best = .{ .entries = e2, .cl_lengths = cur_lengths, .header_bits = cost };
 			}
@@ -838,7 +897,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 			try dpClSection(alloc, dist_lengths, &cur_lengths, &e2);
 			const cur_freq = clFreqOf(e2.items);
 			cur_lengths = packageMergeCl(&cur_freq);
-			const cost = try clHeaderBits(&cur_lengths, e2.items);
+			const cost = try clHeaderBitsOfFreq(&cur_lengths, &cur_freq);
 			if (cost < best.?.header_bits) {
 				best = .{ .entries = e2, .cl_lengths = cur_lengths, .header_bits = cost };
 			}
@@ -859,7 +918,7 @@ fn buildClUncached(builder: Builder, alloc: std.mem.Allocator, ll_lengths: []con
 			var cur_lengths: [19]u8 = @splat(0);
 			freqToLengths(&cur_freq, 7, &cur_lengths);
 			for (0..3) |_| {
-				const cost = try clHeaderBits(&cur_lengths, cur_entries.items);
+				const cost = try clHeaderBitsOfFreq(&cur_lengths, &cur_freq);
 				if (cost < best.?.header_bits) {
 					best = .{ .entries = cur_entries, .cl_lengths = cur_lengths, .header_bits = cost };
 				}
@@ -1110,20 +1169,40 @@ const nonzero_run_tables = blk: {
 	break :blk table;
 };
 
-const ZeroRunMemo = struct { key: u16, table: RunTable };
-threadlocal var zero_run_used: [128]bool = @splat(false);
-threadlocal var zero_run_memo: [128]ZeroRunMemo = undefined;
+// A zero run has four prices in 1..8, hence 4,096 possible tables. Each is
+// built once, on first use, in the next free pool entry and then published to
+// every thread: tables are immutable and depend only on their key. The pool is
+// zero-filled static storage, so an entry occupies memory only once built.
+// A slot holds 0 (absent), 1 (a thread is building it) or its pool index + 2.
+var zero_run_pool: [4096]RunTable = undefined;
+var zero_run_built: std.atomic.Value(u32) = .init(0);
+var zero_run_slots: [4096]std.atomic.Value(u16) = @splat(.init(0));
+/// For a table another thread is still building; valid until this thread's
+/// next request.
+threadlocal var zero_run_scratch: RunTable = undefined;
 
 fn zeroRunTable(l0: u16, r16: u16, r17: u16, r18: u16) *const RunTable {
 	std.debug.assert(l0 >= 1 and l0 <= 8 and r16 >= 1 and r16 <= 8 and r17 >= 1 and r17 <= 8 and r18 >= 1 and r18 <= 8);
-	const c16 = r16 + 2;
-	const c17 = r17 + 3;
-	const c18 = r18 + 7;
-	const key: u16 = (l0 - 1) | ((c16 - 3) << 3) | ((c17 - 4) << 6) | ((c18 - 8) << 9);
-	const slot = (@as(u32, key) *% 2654435761) >> 25;
-	const entry = &zero_run_memo[slot];
-	if (zero_run_used[slot] and entry.key == key) return &entry.table;
-	const f = &entry.table.costs;
+	const slot = &zero_run_slots[(l0 - 1) | ((r16 - 1) << 3) | ((r17 - 1) << 6) | ((r18 - 1) << 9)];
+	const state = slot.load(.acquire);
+	if (state >= 2) return &zero_run_pool[state - 2];
+	if (state == 0 and slot.cmpxchgStrong(0, 1, .acquire, .acquire) == null) {
+		// One claim per key, so the pool cannot run out.
+		const index = zero_run_built.fetchAdd(1, .monotonic);
+		const table = &zero_run_pool[index];
+		fillZeroRunTable(table, l0, r16 + 2, r17 + 3, r18 + 7);
+		slot.store(@intCast(index + 2), .release);
+		return table;
+	}
+	fillZeroRunTable(&zero_run_scratch, l0, r16 + 2, r17 + 3, r18 + 7);
+	return &zero_run_scratch;
+}
+
+/// Cheapest coding of n zeros for every n, from a literal's price and the
+/// whole prices of the three repeat codes (code length plus extra bits).
+/// Ties prefer literal, then 16, 17, 18, then the shorter repeat.
+fn fillZeroRunTable(table: *RunTable, l0: u16, c16: u16, c17: u16, c18: u16) void {
+	const f = &table.costs;
 	f[0] = 0;
 	var deque: [MAX_CL_SEQ + 1]usize = undefined;
 	var head: usize = 0;
@@ -1152,11 +1231,23 @@ fn zeroRunTable(l0: u16, r16: u16, r17: u16, r18: u16) *const RunTable {
 			if (cost < best) { best = cost; step = .{ .kind = .rep18, .count = @intCast(n - deque[head]) }; }
 		}
 		f[n] = best;
-		entry.table.steps[n] = step;
+		table.steps[n] = step;
 	}
-	entry.key = key;
-	zero_run_used[slot] = true;
-	return &entry.table;
+}
+
+test "a zero-run table requested while another thread builds it is computed privately" {
+	const slot = &zero_run_slots[(3 - 1) | ((5 - 1) << 3) | ((2 - 1) << 6) | ((4 - 1) << 9)];
+	const published = zeroRunTable(3, 5, 2, 4);
+	try std.testing.expect(published != &zero_run_scratch);
+	try std.testing.expectEqual(published, zeroRunTable(3, 5, 2, 4));
+	const state = slot.load(.acquire);
+	try std.testing.expect(state >= 2);
+	slot.store(1, .release);
+	defer slot.store(state, .release);
+	const private = zeroRunTable(3, 5, 2, 4);
+	try std.testing.expectEqual(&zero_run_scratch, private);
+	try std.testing.expectEqualSlices(u16, &published.costs, &private.costs);
+	for (published.steps[1..], private.steps[1..]) |want, got| try std.testing.expectEqual(want, got);
 }
 
 
