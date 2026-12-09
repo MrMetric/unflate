@@ -42,7 +42,10 @@ const SCRATCH_RESET: std.heap.ArenaAllocator.ResetMode = .{ .retain_with_limit =
 /// faults each time, several per evaluated configuration (305,000 pairs and
 /// 3.3 s of system time in a 29 s run on kennedy.xls after ECT). The users do
 /// not nest; `acquire` panics if that changes, since a nested user's reset
-/// would free the outer one's data.
+/// would free the outer one's data. A thread that exits does not return what
+/// its arena retains (at most `retain`): acceptable for the CLI's workers,
+/// which live as long as the process, and something to revisit before the
+/// library is called from short-lived threads.
 const LeafScratch = struct {
 	const retain: std.heap.ArenaAllocator.ResetMode = .{ .retain_with_limit = 256 << 10 };
 	threadlocal var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);

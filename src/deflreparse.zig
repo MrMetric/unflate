@@ -327,7 +327,8 @@ const Carry = struct {
 	}
 };
 
-fn build(a: A, program: ir.Program, owned: bool) !Edges {
+/// Not inlined, and aligned, so that the matcher's placement is fixed: see `parse`.
+noinline fn build(a: A, program: ir.Program, owned: bool) align(64) !Edges {
 	const raw = program.raw();
 	const prior = program.prior();
 	ensure(prior.len <= common.WINDOW_SIZE);
@@ -605,7 +606,14 @@ pub fn prices(builder: encoding.Builder, a: A, h: deflasm.Huff, c: encoding.Coun
 	return p;
 }
 pub const Parse = struct { tokens: []Token, predicted: f64 };
-pub fn parse(a: A, edges: Edges, p: Prices) !Parse {
+/// Aligned to a cache line on purpose, as is `build`. The loops inlined into
+/// these two functions are most of the time on large blocks, and their speed
+/// depends on where they fall in a cache line: the same instructions ran 8%
+/// slower with this function at 48 mod 64 instead of 16, and any edit elsewhere
+/// in the program can move it. Pinning both makes that placement the same in
+/// every build. It does not make large-block timings reproducible to better
+/// than about 2% between builds; what else moves them was not found.
+pub fn parse(a: A, edges: Edges, p: Prices) align(64) !Parse {
 	const raw = edges.program.raw();
 	// Finite external scales may overflow the derived prices or path costs.
 	for (p.ll) |price| if (!std.math.isFinite(price)) return error.NonFiniteCost;
