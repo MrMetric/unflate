@@ -3362,8 +3362,44 @@ const BlockSearch = struct {
 	}
 };
 
+/// Bytes one block search of the ordinary schedule is expected to hold at its
+/// peak, for `MemoryPressure.reserve`. Fitted from above to measurements: peak
+/// RSS at `-j1` of 1,182 single-block inputs (the 300 largest of blocks/ and
+/// 900 at random), less the 2.5 MB an idle process holds. No sample exceeds
+/// it. The largest per decoded-size bucket, in MB rounded up, and the two
+/// samples that came closest to the default formula:
+///
+///     decoded up to  4 KiB  32 KiB  128 KiB  256 KiB  512 KiB  1 MiB  2 MiB
+///     default         16     14      30       38       65      104     14
+///     --fast           3      4      11        9        8       13     14
+///
+///     87,989 bytes: 29.7 MB        772,628 bytes: 93.3 MB
+///
+/// Most searches hold far less (half of them under 0.4 of this), so a
+/// budget that binds runs fewer searches at once than would fit. That is the
+/// price of deciding before a search starts: once it runs it cannot be made
+/// to give memory back. Above `REPARSE_MAX_RAW` nothing is reparsed, so both
+/// modes take the second formula there. Not covered: extended work
+/// (`search_budget` other than 0) grows past this without bound, and
+/// `MemoryPressure.high` stops it instead.
+fn expectedBytes(options: Options, raw_len: usize) usize {
+	if (options.reparse and raw_len <= REPARSE_MAX_RAW) return (20 << 20) + 112 * raw_len;
+	return (12 << 20) +| 2 *| raw_len;
+}
+
+/// Search one block, holding a `MemoryPressure` reservation for it while
+/// `options.memory_pressure` is set.
 fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, prior: []const u8, offset: u3) !OptResult {
 	const program = try ir.Program.decode(alloc, block, prior);
+	const pressure = options.memory_pressure orelse return searchBlock(options, alloc, sub, states, block, program, offset);
+	const bytes = expectedBytes(options, program.raw().len);
+	pressure.reserve(bytes);
+	defer pressure.release(bytes);
+	return searchBlock(options, alloc, sub, states, block, program, offset);
+}
+
+/// The block search proper. The caller holds the block's reservation, if any.
+fn searchBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, program: ir.Program, offset: u3) !OptResult {
 	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer arena.deinit();
 	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -4166,10 +4202,16 @@ fn foldWindow(window: *[common.WINDOW_SIZE]u8, wlen: *usize, raw: []const u8) vo
 /// Pool threads claim only tasks after the driver's current block: a thread
 /// that took that one would make the driver wait for work it was about to do.
 /// A pool thread is woken by whoever leaves a claimable task behind, after a
-/// claim, a release or a scan; one wake creates at most one thread, so the
-/// threads in use follow the tasks on hand, and a stream of one block creates
-/// none. The driver never waits for a task that is not running: it takes an
-/// unclaimed one over and searches it itself.
+/// claim, a release, a scan or a finished search; one wake creates at most one
+/// thread, so the threads in use follow the tasks on hand, and a stream of one
+/// block creates none. The driver never waits for a task that is not running:
+/// it takes an unclaimed one over and searches it itself.
+///
+/// Under `Options.memory_pressure` a task is claimed only together with its
+/// search's reservation (`MemoryPressure.tryReserve`), and left unclaimed
+/// while that is refused. So a claimed task is always running, and the driver
+/// never waits behind a thread that waits for memory. A thread refused memory
+/// leaves the work dry; the next finished search wakes it again.
 const Ahead = struct {
 	const State = enum { ready, running, done, taken };
 
@@ -4181,6 +4223,8 @@ const Ahead = struct {
 		offset: u3,
 		block: Block,
 		prior: []const u8,
+		/// Decoded bytes of `block`, which size its memory reservation.
+		raw_len: usize,
 		state: State = .ready,
 		failed: bool = false,
 		result: OptResult = undefined,
@@ -4197,7 +4241,8 @@ const Ahead = struct {
 	/// arrives. A count of tasks bounds the same thing worse (measured on a
 	/// 588-block PNG with 16 threads: 6.8 s at 32 tasks, 4.3 s at this bound
 	/// alone). It does not bound the process: each running search has its own
-	/// working set, far larger than its task.
+	/// working set, far larger than its task; `MemoryPressure` reservations
+	/// bound those.
 	const max_bytes = 64 << 20;
 
 	work: pool.Pool.Work = .{ .run = help },
@@ -4365,20 +4410,32 @@ const Ahead = struct {
 		self.search(task);
 		self.mutex.lock();
 		self.finish(task);
+		const left = self.claimable();
 		self.mutex.unlock();
+		// Threads refused memory while this search ran marked the work dry;
+		// its reservation is back, so let them try again.
+		if (left) self.helpers.wake(&self.work);
 		return true;
 	}
 
 	/// Without the mutex: the task is `running` and only its claimant touches it.
-	/// An error leaves the search to the driver, which reports it on its own thread.
+	/// Releases the reservation `claim` took. An error leaves the search to the
+	/// driver, which reports it on its own thread.
 	fn search(self: *Ahead, task: *Task) void {
 		var options = self.options;
 		options.stats = &task.stats;
+		defer if (options.memory_pressure) |pressure| pressure.release(expectedBytes(options, task.raw_len));
 		var sub = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 		defer sub.deinit();
 		var states = [_]std.heap.ArenaAllocator{ .init(std.heap.page_allocator), .init(std.heap.page_allocator) };
 		defer for (&states) |*state| state.deinit();
-		task.result = optimizeBlock(options, task.arena.allocator(), &sub, &states, task.block, task.prior, task.offset) catch {
+		const a = task.arena.allocator();
+		const program = ir.Program.decode(a, task.block, task.prior) catch {
+			task.failed = true;
+			return;
+		};
+		std.debug.assert(program.raw().len == task.raw_len);
+		task.result = searchBlock(options, a, &sub, &states, task.block, program, task.offset) catch {
 			task.failed = true;
 			return;
 		};
@@ -4386,9 +4443,15 @@ const Ahead = struct {
 
 	// The rest run under `mutex`.
 
+	/// Claim the first claimable task, with its search's memory reservation
+	/// under `Options.memory_pressure`. Null: none is claimable, or the first
+	/// one's reservation was refused.
 	fn claim(self: *Ahead) ?*Task {
 		for (self.tasks.items) |task| {
 			if (task.state != .ready or task.index <= self.driver) continue;
+			if (self.options.memory_pressure) |pressure| {
+				if (!pressure.tryReserve(expectedBytes(self.options, task.raw_len))) return null;
+			}
 			task.state = .running;
 			return task;
 		}
@@ -4451,7 +4514,8 @@ const Ahead = struct {
 		if (!wanted) return;
 		self.tasks.ensureUnusedCapacity(std.heap.page_allocator, 1) catch return self.stop();
 		const task = std.heap.page_allocator.create(Task) catch return self.stop();
-		task.* = .{ .arena = arena, .index = index, .offset = offset, .block = block, .prior = prior, .bytes = arena.queryCapacity() };
+		task.* = .{ .arena = arena, .index = index, .offset = offset, .block = block, .prior = prior, .raw_len = program.raw().len,
+			.bytes = arena.queryCapacity() };
 		kept = true;
 		self.tasks.appendAssumeCapacity(task);
 		self.bytes += task.bytes;
@@ -4856,7 +4920,7 @@ fn aheadStream(a: std.mem.Allocator) ![]const u8 {
 
 /// Panics unless stopped within its deadline: a deadlock fails the test
 /// instead of hanging it.
-const AheadWatchdog = struct {
+const TestWatchdog = struct {
 	armed: std.atomic.Value(bool) = .init(true),
 	thread: std.Thread = undefined,
 
@@ -4866,19 +4930,19 @@ const AheadWatchdog = struct {
 		return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 	}
 
-	fn start(dog: *AheadWatchdog, seconds: u64) !void {
+	fn start(dog: *TestWatchdog, seconds: u64) !void {
 		dog.thread = try std.Thread.spawn(.{}, watch, .{ dog, now() + seconds * std.time.ns_per_s });
 	}
 
-	fn watch(dog: *AheadWatchdog, deadline: u64) void {
+	fn watch(dog: *TestWatchdog, deadline: u64) void {
 		const span: std.os.linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
 		while (dog.armed.load(.monotonic)) {
-			if (now() > deadline) @panic("watchdog: searches ahead made no progress before the deadline");
+			if (now() > deadline) @panic("watchdog: a test made no progress before its deadline");
 			_ = std.os.linux.nanosleep(&span, null);
 		}
 	}
 
-	fn stop(dog: *AheadWatchdog) void {
+	fn stop(dog: *TestWatchdog) void {
 		dog.armed.store(false, .monotonic);
 		dog.thread.join();
 	}
@@ -4886,7 +4950,7 @@ const AheadWatchdog = struct {
 
 test "blocks searched ahead on lent threads give the sequential output and counters" {
 	if (builtin.os.tag != .linux) return error.SkipZigTest;
-	var dog: AheadWatchdog = .{};
+	var dog: TestWatchdog = .{};
 	try dog.start(600);
 	defer dog.stop();
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4923,6 +4987,213 @@ test "blocks searched ahead on lent threads give the sequential output and count
 	// Results from other threads were used, and some were refused for their offset.
 	try std.testing.expect(ahead_counts.taken.load(.monotonic) > taken);
 	try std.testing.expect(ahead_counts.discarded.load(.monotonic) > discarded);
+	// Memory reservations decide only when a search starts. A limit of one
+	// byte admits one search at a time, the next fits about two.
+	for ([_]Options{ .{}, .{ .reparse = false } }) |mode| {
+		var expected_stats: ExploreStats = .{};
+		var sequential = mode;
+		sequential.stats = &expected_stats;
+		var expected: std.ArrayList(u8) = .empty;
+		_ = try optimize(a, &expected, input, sequential, .none);
+		for ([_]usize{ 1, 2 * expectedBytes(mode, 400) }) |limit| {
+			var helpers = pool.Pool.init(3);
+			defer helpers.deinit();
+			for (0..5) |_| {
+				var pressure: MemoryPressure = .{ .limit = limit };
+				var stats: ExploreStats = .{};
+				var pooled = mode;
+				pooled.stats = &stats;
+				pooled.helpers = &helpers;
+				pooled.memory_pressure = &pressure;
+				var out: std.ArrayList(u8) = .empty;
+				defer out.deinit(a);
+				_ = try optimize(a, &out, input, pooled, .none);
+				try std.testing.expectEqualSlices(u8, expected.items, out.items);
+				try std.testing.expectEqualDeep(expected_stats, stats);
+				try std.testing.expectEqual(@as(usize, 0), pressure.reserved);
+			}
+		}
+	}
+}
+
+test "memory reservations total at most the limit, an oversize one only alone" {
+	if (builtin.os.tag != .linux) return error.SkipZigTest;
+	var dog: TestWatchdog = .{};
+	try dog.start(120);
+	defer dog.stop();
+	const limit = 1000;
+	const cycles = 400;
+	const Shared = struct {
+		pressure: MemoryPressure = .{ .limit = limit },
+		/// Reservations between their `reserve` and `release`: count << 32 | bytes.
+		/// Added after reserving and removed before releasing, so these are
+		/// always a subset of what `pressure` holds.
+		held: std.atomic.Value(u64) = .init(0),
+		most: std.atomic.Value(u64) = .init(0),
+		/// The largest total of two or more reservations at once.
+		most_shared: std.atomic.Value(u64) = .init(0),
+		alone_over: std.atomic.Value(usize) = .init(0),
+		refused: std.atomic.Value(usize) = .init(0),
+		violations: std.atomic.Value(usize) = .init(0),
+
+		fn run(s: *@This(), seed: u64) void {
+			var prng = std.Random.DefaultPrng.init(seed);
+			const random = prng.random();
+			for (0..cycles) |_| {
+				// A third of the requests exceed the limit on their own.
+				const bytes = random.intRangeAtMost(u64, 1, limit * 3 / 2);
+				if (random.boolean()) {
+					s.pressure.reserve(bytes);
+				} else if (!s.pressure.tryReserve(bytes)) {
+					_ = s.refused.fetchAdd(1, .monotonic);
+					continue;
+				}
+				const delta = (@as(u64, 1) << 32) + bytes;
+				const now = s.held.fetchAdd(delta, .monotonic) + delta;
+				const total = now & 0xffff_ffff;
+				if (total > limit) {
+					if (now >> 32 != 1) _ = s.violations.fetchAdd(1, .monotonic);
+					_ = s.alone_over.fetchAdd(1, .monotonic);
+				}
+				_ = s.most.fetchMax(total, .monotonic);
+				if (now >> 32 >= 2) _ = s.most_shared.fetchMax(total, .monotonic);
+				const span: std.os.linux.timespec = .{ .sec = 0, .nsec = random.uintLessThan(u32, 20_000) };
+				_ = std.os.linux.nanosleep(&span, null);
+				_ = s.held.fetchSub(delta, .monotonic);
+				s.pressure.release(bytes);
+			}
+		}
+	};
+	var shared: Shared = .{};
+	var threads: [8]std.Thread = undefined;
+	for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Shared.run, .{ &shared, 0x5e5e + i });
+	for (threads) |t| t.join();
+	try std.testing.expectEqual(@as(usize, 0), shared.violations.load(.monotonic));
+	try std.testing.expectEqual(@as(usize, 0), shared.pressure.reserved);
+	try std.testing.expectEqual(@as(u64, 0), shared.held.load(.monotonic));
+	// The schedule exercised every case: refusals, an oversize reservation
+	// alone, and several reservations at once.
+	try std.testing.expect(shared.refused.load(.monotonic) > 0);
+	try std.testing.expect(shared.alone_over.load(.monotonic) > 0);
+	try std.testing.expect(shared.most.load(.monotonic) > limit);
+	try std.testing.expect(shared.most_shared.load(.monotonic) > limit / 2);
+}
+
+test "tryReserve refuses exactly when reserve would wait" {
+	if (builtin.os.tag != .linux) return error.SkipZigTest;
+	var dog: TestWatchdog = .{};
+	try dog.start(60);
+	defer dog.stop();
+	var pressure: MemoryPressure = .{ .limit = 100 };
+	try std.testing.expect(pressure.tryReserve(150)); // alone, past the limit
+	try std.testing.expect(!pressure.tryReserve(1));
+	pressure.release(150);
+	try std.testing.expect(pressure.tryReserve(60));
+	try std.testing.expect(pressure.tryReserve(40)); // exactly the limit
+	try std.testing.expect(!pressure.tryReserve(1));
+	pressure.release(40);
+	try std.testing.expect(!pressure.tryReserve(41));
+	pressure.reserve(40); // fits: returns at once
+	pressure.release(40);
+	// Refused above, so it waits, until the reservation it does not fit beside ends.
+	const Waiter = struct {
+		fn run(p: *MemoryPressure, done: *std.atomic.Value(bool)) void {
+			p.reserve(41);
+			done.store(true, .release);
+		}
+	};
+	var done: std.atomic.Value(bool) = .init(false);
+	const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &pressure, &done });
+	const span: std.os.linux.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+	_ = std.os.linux.nanosleep(&span, null);
+	try std.testing.expect(!done.load(.acquire));
+	pressure.release(60);
+	waiter.join();
+	try std.testing.expect(done.load(.acquire));
+	try std.testing.expectEqual(@as(usize, 41), pressure.reserved);
+	pressure.release(41);
+	// The default limit does not overflow.
+	var unlimited: MemoryPressure = .{};
+	const half = std.math.maxInt(usize) / 2;
+	try std.testing.expect(unlimited.tryReserve(half));
+	try std.testing.expect(unlimited.tryReserve(half));
+	unlimited.release(half);
+	unlimited.release(half);
+}
+
+test "a block search waits for its memory reservation" {
+	if (builtin.os.tag != .linux) return error.SkipZigTest;
+	var dog: TestWatchdog = .{};
+	try dog.start(60);
+	defer dog.stop();
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var tokens: std.ArrayList(Token) = .empty;
+	for ("a block search waits, a block search runs") |byte| try tokens.append(a, .{ .lit = byte });
+	const block = try (Options{}).encoder().complete(a, tokens.items, true, .{});
+	var pressure: MemoryPressure = .{ .limit = 1 };
+	pressure.reserve(1); // another search holds the budget
+	const Searcher = struct {
+		fn run(p: *MemoryPressure, b: Block, done: *std.atomic.Value(bool), failed: *bool) void {
+			var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+			defer work.deinit();
+			var sub = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+			defer sub.deinit();
+			var states = [_]std.heap.ArenaAllocator{ .init(std.heap.page_allocator), .init(std.heap.page_allocator) };
+			defer for (&states) |*state| state.deinit();
+			_ = optimizeBlock(.{ .memory_pressure = p }, work.allocator(), &sub, &states, b, &.{}, 0) catch {
+				failed.* = true;
+			};
+			done.store(true, .release);
+		}
+	};
+	var done: std.atomic.Value(bool) = .init(false);
+	var failed = false;
+	const searcher = try std.Thread.spawn(.{}, Searcher.run, .{ &pressure, block, &done, &failed });
+	const span: std.os.linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+	_ = std.os.linux.nanosleep(&span, null);
+	try std.testing.expect(!done.load(.acquire));
+	pressure.release(1);
+	searcher.join();
+	try std.testing.expect(done.load(.acquire) and !failed);
+	try std.testing.expectEqual(@as(usize, 0), pressure.reserved);
+}
+
+test "expected search bytes cover the measured peaks and grow with the block" {
+	// Measured peaks (`expectedBytes`), in megabytes: the samples closest to
+	// the estimate at their exact sizes; the largest of any small block at
+	// size one, where the estimate is lowest; and the largest past the
+	// reparse scope at its first size.
+	const Row = struct { size: usize, default: f64, fast: f64 };
+	const rows = [_]Row{
+		.{ .size = 87_989, .default = 29.7, .fast = 10.8 },
+		.{ .size = 772_628, .default = 93.3, .fast = 8 },
+		.{ .size = 893_211, .default = 93.3, .fast = 12.8 },
+		.{ .size = 1, .default = 16, .fast = 4 },
+		.{ .size = REPARSE_MAX_RAW + 1, .default = 14, .fast = 14 },
+	};
+	for (rows) |row| {
+		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{}, row.size))) >= row.default * 1e6);
+		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{ .reparse = false }, row.size))) >= row.fast * 1e6);
+	}
+	// Monotone within each formula; the default mode changes formula past the reparse scope.
+	const Range = struct { mode: Options, lo: usize, hi: usize };
+	const ranges = [_]Range{
+		.{ .mode = .{}, .lo = 0, .hi = REPARSE_MAX_RAW },
+		.{ .mode = .{}, .lo = REPARSE_MAX_RAW + 1, .hi = 4 << 20 },
+		.{ .mode = .{ .reparse = false }, .lo = 0, .hi = 4 << 20 },
+	};
+	for (ranges) |range| {
+		var previous = expectedBytes(range.mode, range.lo);
+		var size = range.lo;
+		while (size < range.hi) {
+			size = @min(size + 4093, range.hi);
+			const bytes = expectedBytes(range.mode, size);
+			try std.testing.expect(bytes >= previous);
+			previous = bytes;
+		}
+	}
 }
 
 test "preserved encoding costs and deep copies agree with assembly" {
@@ -5029,10 +5300,57 @@ pub const MemoryPressure = struct {
 	/// thread-local memo tables (2.8 MB), measured as 4 MB of peak RSS on a
 	/// 21-byte input. Must be cheap and safe to call from several threads.
 	refresh: ?*const fn (*MemoryPressure) void = null,
+	/// Every block search reserves the bytes it is expected to hold at its
+	/// peak (`expectedBytes`) before it starts and releases them when it ends.
+	/// Reservations total at most `limit`, except that one search may always
+	/// run: otherwise a block whose search alone exceeds the limit could never
+	/// be done. A pool thread reserves before it claims a task (`Ahead`), so
+	/// no thread waits for memory while holding work another thread waits
+	/// for. `high` complements this: it is reactive, so it cannot stop searches
+	/// that all start while the process is still small, and reservations do
+	/// not cover extended work. The default admits every search at once.
+	limit: usize = std.math.maxInt(usize),
+	// Reservation state, under `mutex`; only the methods below touch it.
+	reserved: usize = 0,
+	mutex: pool.Mutex = .{},
+	/// Broadcast by every `release`.
+	released: pool.Condition = .{},
 
 	pub fn isHigh(self: *MemoryPressure) bool {
 		if (self.refresh) |refresh| refresh(self);
 		return self.high.load(.monotonic);
+	}
+
+	/// Whether `bytes` more may be reserved now. Compares by subtraction:
+	/// `reserved` may exceed `limit` while one oversize search runs.
+	fn admits(self: *const MemoryPressure, bytes: usize) bool {
+		return self.reserved == 0 or bytes <= self.limit -| self.reserved;
+	}
+
+	/// Wait until `bytes` may be reserved, then reserve them. The caller holds
+	/// no reservation and no lock that a reservation holder could need.
+	pub fn reserve(self: *MemoryPressure, bytes: usize) void {
+		self.mutex.lock();
+		defer self.mutex.unlock();
+		while (!self.admits(bytes)) self.released.wait(&self.mutex);
+		self.reserved += bytes;
+	}
+
+	/// Reserve `bytes` if `reserve` would not wait; false reserves nothing.
+	pub fn tryReserve(self: *MemoryPressure, bytes: usize) bool {
+		self.mutex.lock();
+		defer self.mutex.unlock();
+		if (!self.admits(bytes)) return false;
+		self.reserved += bytes;
+		return true;
+	}
+
+	pub fn release(self: *MemoryPressure, bytes: usize) void {
+		self.mutex.lock();
+		defer self.mutex.unlock();
+		std.debug.assert(self.reserved >= bytes);
+		self.reserved -= bytes;
+		self.released.broadcast();
 	}
 };
 

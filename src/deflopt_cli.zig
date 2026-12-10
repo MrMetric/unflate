@@ -577,10 +577,12 @@ const HELP =
 	\\                    0 disables extra exploration; later options override earlier ones
 	\\  --search-memory M stop a block's extra exploration once its search state exceeds
 	\\                    M MiB (default: unlimited); applies per worker thread
-	\\  --memory M        keep the whole process near M MiB: when it is over, or the
-	\\                    system runs short, extra exploration stops with its best
-	\\                    result and new files wait (default: auto, half of the
-	\\                    memory available at start; 0: no limit)
+	\\  --memory M        keep the whole process near M MiB: block searches start
+	\\                    only while their expected memory fits (one always may);
+	\\                    when it is over, or the system runs short, extra
+	\\                    exploration stops with its best result and new files
+	\\                    wait (default: auto, half of the memory available at
+	\\                    start; 0: no limit)
 	\\  --boundary-slack N  bytes a block's codebooks may reach beyond it (default: 16384)
 	\\  --min-dist-codes N  distance codewords every rebuilt tree must carry:
 	\\                    2 (default) complete trees, readable by every decoder

@@ -2,12 +2,19 @@
 //!
 //! The kernel rarely refuses an allocation: with overcommit a process that
 //! takes too much is killed, along with whatever it had found. So the budget
-//! is watched, not discovered by failure. The process's resident size and the
-//! system's available memory are sampled, and `signal.high` is raised while
-//! either is past its bound. Block searches stop their extended work on that
-//! signal and return their best checked result
-//! (`deflopt.Options.memory_pressure`); batch workers wait before opening
-//! another file.
+//! is kept in two ways, neither of which waits for a failure.
+//!
+//! Before it starts, each block search reserves what it is expected to need
+//! (`deflopt.MemoryPressure.reserve`); reservations total at most the budget,
+//! except that one search may always run. This bounds the searches running
+//! at once, which the sampled signal below cannot: it rises only after memory
+//! is taken, and a search cannot be stopped once begun.
+//!
+//! The process's resident size and the system's available memory are
+//! sampled, and `signal.high` is raised while either is past its bound. Block
+//! searches stop their extended work on that signal and return their best
+//! checked result (`deflopt.Options.memory_pressure`); batch workers wait
+//! before opening another file.
 //!
 //! There is no monitor thread: whoever reads the signal takes the sample when
 //! one is due. A thread of its own would cost each run a copy of the
@@ -132,6 +139,7 @@ pub const Governor = struct {
 		var governor: Governor = .{ .budget = budget, .reserve = @min(free, budget) / 8 };
 		governor.signal.exempt = std.math.clamp(budget / (8 * @max(jobs, 1)), 1 << 20, 256 << 20);
 		governor.signal.refresh = refresh;
+		governor.signal.limit = budget;
 		return governor;
 	}
 
