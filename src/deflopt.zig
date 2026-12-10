@@ -444,6 +444,9 @@ const Polisher = struct {
 	offset: u3 = 0,
 	/// Whether `optimizeBlockCfg` zero-pads its winner (`Options.padding`).
 	pad: bool = true,
+	/// `BlockSearch.stored_in_reach` of the search this polisher works for;
+	/// null outside a block search, where nothing is recorded.
+	stored_in_reach: ?*bool = null,
 
 	fn encoder(p: Polisher) encoding.Builder {
 		return .{ .floor = p.floor, .extra_seeds = p.extra_seeds,
@@ -2417,7 +2420,14 @@ fn jointDescent(p: Polisher, alloc: std.mem.Allocator, seed: Huff, orig_tokens: 
 	return .{ .h = best, .cost = best_cost };
 }
 
-const OptResult = struct { block: Block, raw: []const u8, bits: i64 = 0 };
+const OptResult = struct {
+	block: Block,
+	raw: []const u8,
+	bits: i64 = 0,
+	/// Set only by `optimizeBlock`: the same search at any of the eight output
+	/// bit offsets returns this block and `bits` (`BlockSearch.stored_in_reach`).
+	offset_free: bool = false,
+};
 
 fn litTokens(alloc: std.mem.Allocator, raw: []const u8) ![]Token {
 	const toks = try alloc.alloc(Token, raw.len);
@@ -2911,6 +2921,19 @@ const BlockSearch = struct {
 	memory_limit: bool = false,
 	/// `retained()` when extended work first ran.
 	extended_from: ?usize = null,
+	/// Whether a stored price could have decided anything in this search. Set
+	/// from the start for a stored input, whose own price depends on `offset`,
+	/// and for a caller's memo, whose projection cache replays reads that were
+	/// not evaluated here; otherwise set by `optimizeBlockCfg` when stored comes
+	/// within reach of its cheapest other candidate at any of the eight offsets.
+	/// The stored price is the only one that depends on `offset`, and
+	/// `optimizeBlockCfg` is the only place a stored candidate is built. While
+	/// this stays unset no candidate is stored, every comparison comes out the
+	/// same at every offset, and the result is offset-free (`OptResult`).
+	/// `record` and `optimizeBlock` panic on a stored candidate or result while
+	/// it is unset, so a path that builds stored without passing the criterion
+	/// fails loudly instead of being reported offset-free.
+	stored_in_reach: bool,
 
 	/// `run` retires every agenda it starts unless an error interrupts it.
 	fn deinit(self: *BlockSearch) void {
@@ -2996,6 +3019,7 @@ const BlockSearch = struct {
 		if (!entry.found_existing) {
 			entry.key_ptr.* = try self.a.dupe(u8, bytes);
 			const candidate = try self.block(id);
+			if (candidate.body == .stored and !self.stored_in_reach) @panic("stored candidate in a search reported offset-free");
 			entry.value_ptr.* = .{ .bits = try blockCost(self.offset, candidate),
 				.eligible = satisfiesDistFloor(candidate, self.input, self.options.min_dist_codes),
 				.reparsable = self.canReparse(candidate) };
@@ -3225,8 +3249,9 @@ const BlockSearch = struct {
 		self.measure(job);
 	}
 
-	fn polisher(self: *const BlockSearch, floor: u8) Polisher {
-		return .{ .floor = floor, .memo = self.memo, .offset = self.offset, .pad = self.options.padding == .candidates };
+	fn polisher(self: *BlockSearch, floor: u8) Polisher {
+		return .{ .floor = floor, .memo = self.memo, .offset = self.offset, .pad = self.options.padding == .candidates,
+			.stored_in_reach = &self.stored_in_reach };
 	}
 
 	/// `Options.padding == .record`: zero-pad the record's literal table; true
@@ -3337,13 +3362,16 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 	var search: BlockSearch = .{ .arena = &arena, .a = arena.allocator(), .scratch = &scratch, .options = options,
 		.input = block, .input_bits = try blockCost(offset, block), .program = program, .offset = offset, .sub = sub, .polish_states = states,
 		.memo = if (memo) |*owned| owned else options.memo, .caller_memo = options.memo != null,
-		.session = options.feedback_session orelse &session, .stats = options.stats orelse &stats };
+		.session = options.feedback_session orelse &session, .stats = options.stats orelse &stats,
+		.stored_in_reach = block.body == .stored or options.memo != null };
 	defer search.deinit();
 	try search.run();
 	// Standalone candidate serialization cannot retain input padding at another offset.
 	const result = if (search.best == 0) try dupeBlock(alloc, block)
 		else try blockFromBytes(alloc, search.states.keys()[search.best]);
-	return .{ .block = result, .raw = program.raw(), .bits = search.bits(search.best) };
+	const offset_free = !search.stored_in_reach;
+	if (result.body == .stored and offset_free) @panic("stored block search result reported offset-free");
+	return .{ .block = result, .raw = program.raw(), .bits = search.bits(search.best), .offset_free = offset_free };
 }
 
 /// Restart the full portfolio from each strictly cheaper emitted winner.
@@ -3622,7 +3650,16 @@ fn optimizeBlockCfg(p: Polisher, alloc: std.mem.Allocator, block: Block, pc: Pre
 		.stored => {},
 	}
 
-	const best = @min(@min(@min(dyn_cost, fix.cost), @min(all_dyn_cost, all_fix_cost)), @min(@min(stor_cost, reenc_cost), orig_cost));
+	const others = @min(@min(@min(dyn_cost, fix.cost), @min(all_dyn_cost, all_fix_cost)), @min(reenc_cost, orig_cost));
+	const best = @min(others, stor_cost);
+	// Stored is the only offset-dependent price here. If every other candidate
+	// is strictly below stored at all eight offsets, stored loses this `@min`
+	// and the tests below at every offset, and this call behaves identically.
+	if (p.stored_in_reach) |seen| {
+		var cheapest_stored: i64 = std.math.maxInt(i64);
+		for (0..8) |o| cheapest_stored = @min(cheapest_stored, storedCost(@intCast(o), raw));
+		if (others >= cheapest_stored) seen.* = true;
+	}
 
 	var result: OptResult = blk: {
 		if (best == orig_cost) break :blk .{ .block = block, .raw = raw };
@@ -4054,6 +4091,21 @@ fn storedWinsAtOffset(block: Block, offset: u3) !bool {
 	return storedRegionCost(size, offset) < try blockCost(0, block);
 }
 
+/// `Options.check_offset_free`: repeat an offset-free search at the other
+/// offsets. Results are dropped; counters are not collected.
+fn checkOffsetFree(options: Options, a: std.mem.Allocator, cfg: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, prior: []const u8, offset: u3, found: OptResult) !void {
+	std.debug.assert(found.offset_free);
+	var quiet = options;
+	quiet.stats = null;
+	const expected = try blockBytes(a, found.block);
+	for (0..8) |o| {
+		if (o == offset) continue;
+		const other = try optimizeBlock(quiet, a, cfg, states, block, prior, @intCast(o));
+		if (!other.offset_free or other.bits != found.bits or !std.mem.eql(u8, expected, try blockBytes(a, other.block)))
+			@panic("offset-free block search differs at another offset");
+	}
+}
+
 /// Streaming loop with one reader and one writer.
 /// Each block is parsed and optimized in per-block scratch, folded into the
 /// 32 KB window, and either emitted or added to the pending Huffman run. Memory
@@ -4143,9 +4195,12 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		// Huffman outputs are already closed under this search unless their
 		// starting offset changed. Stored blocks may be newly lowered chunks.
 		const search_it = if (fresh) |f| (index >= f.len or f[index] or b.body == .stored or try storedWinsAtOffset(b, offset)) else (first_pass or b.body == .stored or offset != source_offset);
-		var res: OptResult = if (search_it)
-			try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], offset)
-		else .{ .block = b, .raw = (try ir.Program.decode(scratch.allocator(), b, window[0..wlen])).raw() };
+		var res: OptResult = if (search_it) found: {
+			const found = try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], offset);
+			if (options.check_offset_free and found.offset_free)
+				try checkOffsetFree(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], offset, found);
+			break :found found;
+		} else .{ .block = b, .raw = (try ir.Program.decode(scratch.allocator(), b, window[0..wlen])).raw() };
 		if (run.blocks != 0 and (res.block.body != .huff or !sameCodebooks(run.header.body.huff, res.block.body.huff))) {
 			_ = try run.emit(options, &w, &cfg_scratch, &states);
 			const actual: u3 = @intCast(w.totalBits() & 7);
@@ -4202,6 +4257,154 @@ test "stored region costs match assembly at every offset and chunk limit" {
 			try std.testing.expectEqual(storedRegionCost(size, @intCast(offset)), @as(i64, @intCast(w.totalBits() - offset)));
 		}
 	}
+}
+
+const OffsetClass = enum { free, differs, bits_differ, equal };
+
+/// Search `block` at all eight output offsets. Reporting offset-free at one
+/// offset requires the report and the same block and bits at all of them.
+fn offsetClass(options: Options, block: Block, prior: []const u8) !OffsetClass {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var sub = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer sub.deinit();
+	var states = [_]std.heap.ArenaAllocator{ .init(std.testing.allocator), .init(std.testing.allocator) };
+	defer for (&states) |*state| state.deinit();
+	var free: usize = 0;
+	var same_bytes = true;
+	var same_bits = true;
+	var first_bits: i64 = undefined;
+	var first_bytes: []const u8 = undefined;
+	for (0..8) |offset| {
+		const result = try optimizeBlock(options, a, &sub, &states, block, prior, @intCast(offset));
+		const bytes = try blockBytes(a, result.block);
+		if (result.offset_free) free += 1;
+		if (offset == 0) {
+			first_bits = result.bits;
+			first_bytes = bytes;
+		}
+		same_bytes = same_bytes and std.mem.eql(u8, bytes, first_bytes);
+		same_bits = same_bits and result.bits == first_bits;
+	}
+	if (free != 0) {
+		try std.testing.expectEqual(8, free);
+		try std.testing.expect(same_bytes and same_bits);
+		return .free;
+	}
+	return if (!same_bytes) .differs else if (!same_bits) .bits_differ else .equal;
+}
+
+/// Literals from a skewed alphabet and valid matches, some reaching into a
+/// prior window; or short uniform noise, whose fixed and stored costs are close.
+fn randomOffsetBlock(a: std.mem.Allocator, random: std.Random, max_len: usize) !struct { block: Block, prior: []const u8 } {
+	const noise = random.uintLessThan(u8, 4) == 0;
+	const alphabet: u16 = if (noise) 256 else random.intRangeAtMost(u16, 1, 256);
+	const base: u16 = random.uintLessThan(u16, 257 - alphabet);
+	const prior_len: usize = switch (random.uintLessThan(u8, 3)) {
+		0 => 0,
+		1 => random.intRangeAtMost(usize, 1, 64),
+		else => random.intRangeAtMost(usize, 1, 4096),
+	};
+	const literal = struct {
+		fn pick(r: std.Random, from: u16, size: u16, uniform: bool) u8 {
+			const i = r.uintLessThan(u16, size);
+			return @intCast(from + if (uniform) i else @min(i, r.uintLessThan(u16, size)));
+		}
+	}.pick;
+	const prior = try a.alloc(u8, prior_len);
+	for (prior) |*byte| byte.* = literal(random, base, alphabet, noise);
+	const target = if (noise) random.intRangeAtMost(usize, 8, 80)
+		else random.intRangeAtMost(usize, 1, @as(usize, 1) << random.intRangeAtMost(u6, 2, @intCast(std.math.log2_int(usize, max_len))));
+	const match_rate = if (noise) 0 else random.uintLessThan(u8, 4);
+	var tokens: std.ArrayList(Token) = .empty;
+	var produced: usize = 0;
+	while (produced < target) {
+		const available = prior_len + produced;
+		if (available != 0 and random.uintLessThan(u8, 8) < 2 * match_rate) {
+			const far = @min(available, common.WINDOW_SIZE);
+			const distance = if (random.boolean()) random.intRangeAtMost(usize, 1, @min(far, 16)) else random.intRangeAtMost(usize, 1, far);
+			const length = if (random.uintLessThan(u8, 8) == 0) random.intRangeAtMost(u16, 3, 258) else random.intRangeAtMost(u16, 3, 20);
+			try tokens.append(a, .{ .match = .{ .length = length, .distance = @intCast(distance) } });
+			produced += length;
+		} else {
+			try tokens.append(a, .{ .lit = literal(random, base, alphabet, noise) });
+			produced += 1;
+		}
+	}
+	const is_last = random.boolean();
+	const block = if (random.boolean()) fixedHuffBlock(tokens.items, is_last)
+		else try (Polisher{}).encoder().complete(a, tokens.items, is_last, .{});
+	return .{ .block = block, .prior = prior };
+}
+
+test "offset-free searches give one result at every offset" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const p: Polisher = .{};
+
+	// Fixed literals 144..255 cost 9 bits each and the header and EOB 10;
+	// stored costs 35, 0..7 bits of alignment and 8 per byte. Fixed wins
+	// below 25 literals at every offset; from 26 to 32 the offset decides.
+	var high: [48]Token = undefined;
+	for (&high, 0..) |*token, i| token.* = .{ .lit = @intCast(144 + 2 * i) };
+	const modes = [_]Options{ .{ .reparse = false }, .{}, .{ .search_budget = 4 } };
+	var crossings: usize = 0;
+	for (16..high.len + 1) |k| {
+		for (modes) |options| {
+			const fixed = try offsetClass(options, fixedHuffBlock(high[0..k], true), &.{});
+			if (k < 25) try std.testing.expectEqual(.free, fixed);
+			const dynamic = try offsetClass(options, try p.encoder().complete(a, high[0..k], k % 2 == 0, .{}), &.{});
+			for ([_]OffsetClass{ fixed, dynamic }) |class| {
+				if (class == .differs) crossings += 1;
+			}
+		}
+	}
+	try std.testing.expect(crossings > 0);
+
+	// Plainly compressible: a long run, and repeated text with matches.
+	var run: [9]Token = @splat(.{ .match = .{ .length = 258, .distance = 1 } });
+	run[0] = .{ .lit = 'a' };
+	const text = "the quick brown fox jumps over the lazy dog; ";
+	var repeated: [text.len + 12]Token = undefined;
+	for (repeated[0..text.len], text) |*token, byte| token.* = .{ .lit = byte };
+	for (repeated[text.len..], 0..) |*token, i| token.* = if (i % 3 == 2) .{ .lit = @intCast('0' + i) }
+		else .{ .match = .{ .length = @intCast(10 + i), .distance = @intCast(text.len + i) } };
+	for ([_][]const Token{ &run, &repeated }) |tokens| {
+		for (modes) |options| {
+			try std.testing.expectEqual(.free, try offsetClass(options, fixedHuffBlock(tokens, true), &.{}));
+			try std.testing.expectEqual(.free, try offsetClass(options, try p.encoder().complete(a, tokens, false, .{}), text));
+		}
+	}
+
+	// A stored input's own price depends on the offset: never offset-free,
+	// however well it compresses.
+	const stored: Block = .{ .is_last = true, .body = .{ .stored = text ++ text ++ text ++ text } };
+	for (modes) |options| try std.testing.expect(try offsetClass(options, stored, &.{}) != .free);
+
+	// Above 65,535 bytes no single stored block can represent it, even where
+	// stored would be cheaper per byte than any Huffman code.
+	var prng = std.Random.DefaultPrng.init(0x0ff5e7);
+	const random = prng.random();
+	const noise = try a.alloc(Token, 70000);
+	for (noise) |*token| token.* = .{ .lit = random.int(u8) };
+	try std.testing.expectEqual(.free, try offsetClass(.{ .reparse = false }, fixedHuffBlock(noise, true), &.{}));
+
+	var free_random: usize = 0;
+	for ([_]struct { options: Options, blocks: usize, max_len: usize }{
+		.{ .options = .{ .reparse = false }, .blocks = 600, .max_len = 4096 },
+		.{ .options = .{}, .blocks = 200, .max_len = 2048 },
+		.{ .options = .{ .search_budget = 4 }, .blocks = 60, .max_len = 512 },
+	}) |sample| {
+		for (0..sample.blocks) |_| {
+			var block_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+			defer block_arena.deinit();
+			const generated = try randomOffsetBlock(block_arena.allocator(), random, sample.max_len);
+			if (try offsetClass(sample.options, generated.block, generated.prior) == .free) free_random += 1;
+		}
+	}
+	try std.testing.expect(free_random > 0);
 }
 
 test "preserved encoding costs and deep copies agree with assembly" {
@@ -4351,6 +4554,10 @@ pub const Options = struct {
 	memo: ?*OptimizerMemo = null,
 	/// Accumulate across calls when supplied; otherwise counters are discarded.
 	stats: ?*ExploreStats = null,
+	/// Diagnostic: repeat each offset-free first-pass block search at the
+	/// other seven offsets and panic unless every result is identical.
+	/// Multiplies the work by up to eight; outputs are unchanged.
+	check_offset_free: bool = false,
 
 	pub fn encoder(options: Options) encoding.Builder {
 		std.debug.assert(options.min_dist_codes <= 2);
@@ -4681,7 +4888,8 @@ test "a cached transition preserves another walk's remaining rounds" {
 	const input = fixedHuffBlock(&tokens, true);
 	var search: BlockSearch = .{ .arena = &arena, .a = a, .scratch = &scratch, .options = .{},
 		.input = input, .input_bits = try blockCost(0, input), .program = try ir.Program.decode(a, input, &.{}),
-		.offset = 0, .sub = &sub, .polish_states = &states, .memo = &memo, .session = &session, .stats = &stats };
+		.offset = 0, .sub = &sub, .polish_states = &states, .memo = &memo, .session = &session, .stats = &stats,
+		.stored_in_reach = false };
 	defer search.deinit();
 	try search.start(0, null);
 	_ = search.agenda().primary.pop(search.feedback_jobs.items); // Exercise the original Huffman seed directly.

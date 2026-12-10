@@ -47,4 +47,6 @@ test {
 	std.testing.refAllDecls(@import("deflmeasure.zig"));
 	// The CLI's memory governor has no test root of its own.
 	std.testing.refAllDecls(@import("deflmemory.zig"));
+	// The thread pool has no test root of its own.
+	std.testing.refAllDecls(@import("deflpool.zig"));
 }

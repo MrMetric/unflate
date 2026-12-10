@@ -579,6 +579,8 @@ const HELP =
 	\\  --confirm-winner  fully evaluate each reparse round winner (default: off)
 	\\  --explore-stats   print per-input evaluation counters to stderr (default: off)
 	\\  --measure-agreement  compare cheaper evaluations against full (default: off)
+	\\  --check-offset-free  repeat offset-free block searches at every other bit
+	\\                    offset and abort on any difference (default: off)
 	\\  --version         print native build identity and exit
 	\\  -h, --help        this help
 	\\  --                treat remaining arguments as filenames
@@ -677,6 +679,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		} else if (args.flag("--measure-agreement")) {
 			explore_stats_wanted = true;
 			options.stream.explore_read.measure_agreement = true;
+		} else if (args.flag("--check-offset-free")) {
+			options.stream.check_offset_free = true;
 		} else if (args.flag("--version")) {
 			fdPrint(1, "{s}", .{@import("deflversion.zig").text});
 			return;
