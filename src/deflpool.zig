@@ -5,6 +5,8 @@
 //! lends them to the `Pool`; an owner with divisible work (the block searches
 //! of one stream) offers a `Pool.Work` and wakes it while it has units to
 //! hand out. Pool threads take units from any woken work, rotating among them.
+//! `each` is such an owner for a loop whose iterations are independent (the
+//! entries of a ZIP).
 //!
 //! Threads are created only when woken work finds no idle thread, never in
 //! advance: every thread of this program carries about 0.95 MB of resident
@@ -259,6 +261,57 @@ pub const Pool = struct {
 	}
 };
 
+/// Call `body(context, i)` once for every i below `count`, on the calling
+/// thread and on any thread `pool` lends; return when all calls have returned.
+/// Calls may run concurrently and in any order; `body` cannot fail, so a
+/// caller records errors in its own per-index state.
+///
+/// Without a pool, with fewer than two indices, or while the pool's capacity
+/// is zero, this is a plain loop on the calling thread: nothing is offered and
+/// no thread is created. Capacity that arrives during the loop (a lend from
+/// another thread) is noticed at the next index the caller claims.
+pub fn each(pool: ?*Pool, count: usize, context: *anyopaque, body: *const fn (*anyopaque, usize) void) void {
+	var job: Each = .{ .pool = pool, .count = count, .context = context, .body = body };
+	while (true) {
+		const i = job.next.fetchAdd(1, .monotonic);
+		if (i >= count) break;
+		if (i + 1 < count) {
+			if (job.offered) {
+				pool.?.wake(&job.work);
+			} else if (pool) |p| if (p.capacity() != 0) {
+				p.offer(&job.work);
+				job.offered = true;
+				p.wake(&job.work);
+			};
+		}
+		body(context, i);
+	}
+	// `job` lives on this stack: no pool thread may still be inside `run`.
+	if (job.offered) pool.?.withdraw(&job.work);
+}
+
+const Each = struct {
+	work: Pool.Work = .{ .run = run },
+	pool: ?*Pool,
+	count: usize,
+	context: *anyopaque,
+	body: *const fn (*anyopaque, usize) void,
+	/// The next index to claim; claims past `count` find nothing.
+	next: Atomic(usize) = .init(0),
+	/// Read and written only by the calling thread.
+	offered: bool = false,
+
+	/// Claim an index; another one left unclaimed is another unit on offer.
+	fn run(work: *Pool.Work) bool {
+		const job: *Each = @fieldParentPtr("work", work);
+		const i = job.next.fetchAdd(1, .monotonic);
+		if (i >= job.count) return false;
+		if (i + 1 < job.count) job.pool.?.wake(work);
+		job.body(job.context, i);
+		return true;
+	}
+};
+
 // Tests. The threaded ones use Linux clocks and sleeps and skip elsewhere.
 
 const testing = std.testing;
@@ -338,6 +391,99 @@ const Units = struct {
 		return true;
 	}
 };
+
+/// Test body for `each`: counts the runs of each index and where they ran.
+const Indices = struct {
+	hits: []Atomic(u8),
+	caller: std.Thread.Id,
+	/// Calls that ran on a thread other than `caller`.
+	elsewhere: Atomic(usize) = .init(0),
+	/// Calls that have returned.
+	done: Atomic(usize) = .init(0),
+	/// How long a call takes on the calling thread and on any other.
+	caller_ns: u64 = 0,
+	other_ns: u64 = 0,
+
+	fn body(context: *anyopaque, i: usize) void {
+		const x: *Indices = @ptrCast(@alignCast(context));
+		_ = x.hits[i].fetchAdd(1, .monotonic);
+		const here = std.Thread.getCurrentId() == x.caller;
+		if (!here) _ = x.elsewhere.fetchAdd(1, .monotonic);
+		const ns = if (here) x.caller_ns else x.other_ns;
+		if (ns != 0) pause(ns);
+		_ = x.done.fetchAdd(1, .release);
+	}
+};
+
+test "each: every index runs once; no thread without capacity or a second index" {
+	if (!is_linux) return error.SkipZigTest;
+	var dog: Watchdog = .{};
+	try dog.start("each", 120);
+	defer dog.stop();
+	var hits: [1000]Atomic(u8) = undefined;
+	for ([_]usize{ 0, 1, 2, 1000 }) |count| {
+		for ([_]?usize{ null, 0, 1, 4 }) |limit| {
+			for (hits[0..count]) |*h| h.* = .init(0);
+			const unit_ns: u64 = if (count > 2) 20 * std.time.ns_per_us else std.time.ns_per_ms;
+			var x: Indices = .{ .hits = hits[0..count], .caller = std.Thread.getCurrentId(), .caller_ns = unit_ns, .other_ns = unit_ns };
+			var pool: Pool = .init(limit orelse 0);
+			each(if (limit == null) null else &pool, count, &x, Indices.body);
+			for (hits[0..count]) |h| try testing.expectEqual(@as(u8, 1), h.load(.monotonic));
+			try testing.expectEqual(count, x.done.load(.monotonic));
+			// One thread per wake at most, and a claim wakes only while another index is unclaimed.
+			const threads = pool.threads.items.len;
+			try testing.expect(threads <= (limit orelse 0) and threads + 1 <= @max(count, 1));
+			if (limit == null or limit == 0 or count < 2) try testing.expectEqual(@as(usize, 0), x.elsewhere.load(.monotonic));
+			try testing.expectEqual(@as(?*Pool.Work, null), pool.works);
+			pool.deinit();
+		}
+	}
+}
+
+test "each: threads lent during the loop join it" {
+	if (!is_linux) return error.SkipZigTest;
+	var dog: Watchdog = .{};
+	try dog.start("each lend", 60);
+	defer dog.stop();
+	const count = 400;
+	var hits: [count]Atomic(u8) = @splat(.init(0));
+	var x: Indices = .{ .hits = &hits, .caller = std.Thread.getCurrentId(), .caller_ns = std.time.ns_per_ms, .other_ns = std.time.ns_per_ms };
+	var pool: Pool = .init(0);
+	const Lender = struct {
+		fn lend(p: *Pool, done: *const Atomic(usize)) void {
+			waitFor(done, 20, 30) catch return;
+			p.lend(2);
+		}
+	};
+	const lender = try std.Thread.spawn(.{}, Lender.lend, .{ &pool, &x.done });
+	each(&pool, count, &x, Indices.body);
+	lender.join();
+	for (hits) |h| try testing.expectEqual(@as(u8, 1), h.load(.monotonic));
+	try testing.expectEqual(@as(usize, 2), pool.capacity());
+	try testing.expect(x.elsewhere.load(.monotonic) >= 1);
+	try testing.expect(pool.threads.items.len >= 1 and pool.threads.items.len <= 2);
+	pool.deinit();
+}
+
+test "each: returns only after every call has returned" {
+	if (!is_linux) return error.SkipZigTest;
+	var dog: Watchdog = .{};
+	try dog.start("each wait", 60);
+	defer dog.stop();
+	// The caller's calls are short and the pool's long: the caller runs out
+	// of indices while pool threads are still inside theirs.
+	const count = 16;
+	for (0..5) |_| {
+		var hits: [count]Atomic(u8) = @splat(.init(0));
+		var x: Indices = .{ .hits = &hits, .caller = std.Thread.getCurrentId(), .caller_ns = std.time.ns_per_ms, .other_ns = 40 * std.time.ns_per_ms };
+		var pool: Pool = .init(4);
+		each(&pool, count, &x, Indices.body);
+		try testing.expectEqual(@as(usize, count), x.done.load(.acquire));
+		try testing.expect(x.elsewhere.load(.monotonic) >= 1);
+		for (hits) |h| try testing.expectEqual(@as(u8, 1), h.load(.monotonic));
+		pool.deinit();
+	}
+}
 
 test "mutex: increments under the lock are exact" {
 	if (!is_linux) return error.SkipZigTest;

@@ -122,8 +122,19 @@ fn optimizeBytes(alloc: std.mem.Allocator, kind: Kind, data: []const u8, source:
 	return containers.optimize(alloc, kind, data, local);
 }
 
-fn startGovernor(limit: memory.Limit, jobs: usize) void {
-	governor = memory.Governor.init(limit, jobs);
+/// Threads a stream's block searches may borrow: those of `-j` that have no
+/// file to work on. Never deinitialized: when the process exits no work is on
+/// offer, and idle threads end with it.
+var helpers: deflopt.pool.Pool = .init(0);
+
+/// Pool threads start no search while the governor reports memory short.
+fn holdHelpers() bool {
+	return if (governor) |*running| running.signal.isHigh() else false;
+}
+
+/// `threads`: those that can be searching at once, which share the exemption.
+fn startGovernor(limit: memory.Limit, threads: usize) void {
+	governor = memory.Governor.init(limit, threads);
 	if (governor) |*running| options.stream.memory_pressure = &running.signal;
 }
 
@@ -426,6 +437,8 @@ fn report(ctx: *BatchCtx, path: []const u8, r: Result) void {
 }
 
 fn batchWorker(ctx: *BatchCtx) void {
+	// No file is left for this thread: other files' blocks may have it.
+	defer helpers.lend(1);
 	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer arena.deinit();
 	while (true) {
@@ -443,6 +456,7 @@ fn batchWorker(ctx: *BatchCtx) void {
 fn runBatch(alloc: std.mem.Allocator, targets: []const []const u8, jobs: usize, verbose: bool, sniffed_out: usize) u8 {
 	var ctx: BatchCtx = .{ .targets = targets, .verbose = verbose };
 	const nthreads = @min(@max(jobs, 1), targets.len);
+	helpers.lend(@max(jobs, 1) - nthreads);
 	if (nthreads <= 1) {
 		batchWorker(&ctx);
 	} else spawn: {
@@ -542,7 +556,8 @@ const HELP =
 	\\  -i, --input IN    explicit input (pair mode, with -o)
 	\\  -o, --output OUT  explicit output (pair mode, with -i)
 	\\  -y                overwrite an existing output file (pair mode)
-	\\  -j, --jobs N      worker threads (default: half the cores)
+	\\  -j, --jobs N      threads (default: half the cores): each works on a file, and
+	\\                    those without a file help with other files' blocks
 	\\  -v, --verbose     also print already-optimal and skipped files
 	\\  --format TYPE     auto (default), deflate, gzip, png or zip
 	\\  --allow-growth    write results even without byte savings (default: off)
@@ -701,12 +716,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		}
 	}
 
+	// The process never searches on more threads than this.
+	const threads = @max(jobs, 1);
+	helpers.hold = holdHelpers;
+	options.stream.helpers = &helpers;
+
 	if (in_path != null or out_path != null) {
 		if (in_path == null or out_path == null)
 			usageExit("error: -i and -o must be used together", .{});
 		if (files.items.len > 0)
 			usageExit("error: positional files cannot be combined with -i/-o", .{});
-		startGovernor(memory_limit, 1);
+		startGovernor(memory_limit, threads);
+		helpers.lend(threads - 1);
 		finish(runPair(alloc, in_path.?, out_path.?, overwrite));
 	}
 
@@ -715,7 +736,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			fdPrint(1, HELP, .{});
 			std.process.exit(1);
 		}
-		startGovernor(memory_limit, 1);
+		startGovernor(memory_limit, threads);
+		helpers.lend(threads - 1);
 		finish(runFilter(alloc));
 	}
 
@@ -726,6 +748,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		fdPrint(1, "0 file(s) | 0 optimized (saved 0 B) | 0 already optimal | {d} skipped | 0 error(s)\n", .{sniffed_out});
 		return;
 	}
-	startGovernor(memory_limit, @min(@max(jobs, 1), targets.items.len));
+	startGovernor(memory_limit, threads);
 	finish(runBatch(alloc, targets.items, jobs, verbose, sniffed_out));
 }

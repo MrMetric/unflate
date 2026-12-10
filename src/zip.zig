@@ -1,6 +1,7 @@
 //! ZIP directory parsing, lossless assembly and per-entry optimization.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const deflate = @import("deflopt.zig");
 const byteio = @import("byteio.zig");
 const rdint_le = byteio.rdint_le;
@@ -323,32 +324,122 @@ pub fn assembleZipMembers(alloc: std.mem.Allocator, arc: ZipArchive) ![]u8 {
 }
 
 
+/// Entries share no history and no bit offset, so they are optimized
+/// independently, on the calling thread and on any thread `options.helpers`
+/// lends. The result does not depend on which thread ran which entry.
 pub fn optimize(a: std.mem.Allocator, in: []const u8, options: deflate.Options, allow_growth: bool) ![]const u8 {
 	const arc = try parseZipMembers(a, in);
 	if (arc.passthrough) return in;
-	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-	defer scratch.deinit();
+	var eligible: usize = 0;
+	for (arc.entries) |e| eligible += @intFromBool(isUnit(e));
+	if (eligible == 0) return in;
+	const units = try std.heap.page_allocator.alloc(Unit, eligible);
+	defer std.heap.page_allocator.free(units);
+	var next: usize = 0;
+	for (arc.entries) |*e| if (isUnit(e.*)) {
+		units[next] = .{ .entry = e };
+		next += 1;
+	};
+	var job: Entries = .{ .units = units, .options = options, .allow_growth = allow_growth,
+		.caller = if (builtin.is_test) std.Thread.getCurrentId() else {} };
+	defer job.kept.deinit();
+	// A memo or feedback session may not be shared between threads.
+	const helpers = if (options.memo != null or options.feedback_session != null) null else options.helpers;
+	deflate.pool.each(helpers, units.len, &job, optimizeEntry);
 	var changed = false;
-	for (arc.entries) |*e| {
-		if (e.method != ZIP_METHOD_DEFLATE or e.gp_flag & ZIP_FLAG_ENCRYPTED != 0) continue;
-		_ = scratch.reset(.{ .retain_with_limit = 8 << 20 });
-		const es = scratch.allocator();
-		var out: std.ArrayList(u8) = .empty;
-		out.ensureTotalCapacity(es, e.data.len) catch continue;
-		const result = deflate.optimize(es, &out, e.data, options, .crc32) catch |err| switch (err) {
-			error.VerificationFailed => return err,
-			else => continue,
-		};
-		// Invalid payloads remain opaque; directory consistency is independent.
-		if (result.checksum != e.crc32 or result.decoded_size != e.uncomp_size) continue;
-		if (allow_growth or out.items.len < e.data.len) {
-			e.new_data = try a.dupe(u8, out.items);
-			changed = true;
+	for (units) |*unit| {
+		if (options.stats) |stats| stats.merge(unit.stats);
+		switch (unit.outcome) {
+			.skipped => {},
+			.failed => |err| return err,
+			.adopted => |bytes| {
+				unit.entry.new_data = try a.dupe(u8, bytes);
+				changed = true;
+			},
 		}
 	}
 	if (!changed) return in;
 	const result = try assembleZipMembers(a, arc);
 	return if (!allow_growth and result.len > in.len) in else result;
+}
+
+fn isUnit(e: ZipEntry) bool {
+	return e.method == ZIP_METHOD_DEFLATE and e.gp_flag & ZIP_FLAG_ENCRYPTED == 0;
+}
+
+/// One method-8 entry's optimization, written by whichever thread runs it.
+const Unit = struct {
+	entry: *ZipEntry,
+	/// Counters of this entry's searches, merged into the caller's in entry order.
+	stats: deflate.ExploreStats = .{},
+	outcome: union(enum) {
+		/// Left as it is: an unparsable or inconsistent payload, a result
+		/// without a byte gain, or an entry after one that failed.
+		skipped,
+		failed: error{ VerificationFailed, OutOfMemory },
+		/// The verified replacement payload, in `Entries.kept`.
+		adopted: []const u8,
+	} = .skipped,
+};
+
+const Entries = struct {
+	units: []Unit,
+	options: deflate.Options,
+	allow_growth: bool,
+	/// Adopted payloads until the caller copies them into its own allocator,
+	/// which belongs to the calling thread.
+	kept: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+	kept_lock: deflate.pool.Mutex = .{},
+	/// Lowest unit index that failed. The caller returns the first failure in
+	/// entry order, so later entries need not run.
+	failed_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+	/// The thread that called `optimize`, for `test_entries_elsewhere`.
+	caller: if (builtin.is_test) std.Thread.Id else void,
+
+	fn keep(job: *Entries, bytes: []const u8) error{OutOfMemory}![]const u8 {
+		job.kept_lock.lock();
+		defer job.kept_lock.unlock();
+		return job.kept.allocator().dupe(u8, bytes);
+	}
+
+	fn fail(job: *Entries, i: usize, err: error{ VerificationFailed, OutOfMemory }) void {
+		job.units[i].outcome = .{ .failed = err };
+		_ = job.failed_at.fetchMin(i, .monotonic);
+	}
+};
+
+/// Entries optimized off the calling thread, so tests can tell that a pool took part.
+var test_entries_elsewhere: std.atomic.Value(usize) = .init(0);
+/// A unit whose verification tests treat as failed.
+var test_failing_unit: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+fn optimizeEntry(context: *anyopaque, i: usize) void {
+	const job: *Entries = @ptrCast(@alignCast(context));
+	if (i > job.failed_at.load(.monotonic)) return;
+	if (builtin.is_test) {
+		if (std.Thread.getCurrentId() != job.caller) _ = test_entries_elsewhere.fetchAdd(1, .monotonic);
+	}
+	const unit = &job.units[i];
+	const e = unit.entry;
+	var options = job.options;
+	if (options.stats != null) options.stats = &unit.stats;
+	// Only the encoded output lives in this allocator; it must be one that
+	// several threads may use at once, and it frees as the output grows.
+	const working = std.heap.smp_allocator;
+	var out: std.ArrayList(u8) = .empty;
+	defer out.deinit(working);
+	out.ensureTotalCapacity(working, e.data.len) catch return;
+	const result = deflate.optimize(working, &out, e.data, options, .crc32) catch |err| switch (err) {
+		error.VerificationFailed => return job.fail(i, error.VerificationFailed),
+		else => return,
+	};
+	if (builtin.is_test) {
+		if (i == test_failing_unit.load(.monotonic)) return job.fail(i, error.VerificationFailed);
+	}
+	// Invalid payloads remain opaque; directory consistency is independent.
+	if (result.checksum != e.crc32 or result.decoded_size != e.uncomp_size) return;
+	if (!job.allow_growth and out.items.len >= e.data.len) return;
+	unit.outcome = .{ .adopted = job.keep(out.items) catch return job.fail(i, error.OutOfMemory) };
 }
 
 const measure = @import("deflmeasure.zig");
@@ -387,6 +478,169 @@ test "ZIP suffix survives roundtrip and optimization" {
 	const empty = ZIP_EOCD_SIG ++ @as([18]u8, @splat(0));
 	const empty_with_suffix = try std.mem.concat(a, u8, &.{ &empty, &long_suffix });
 	try std.testing.expectEqualSlices(u8, empty_with_suffix, try optimize(a, empty_with_suffix, .{}, false));
+}
+
+/// Entries of `testArchive` that must stay verbatim, by central-directory index.
+const test_malformed_entry = 5;
+const test_bad_crc_entry = 11;
+const test_encrypted_entry = 17;
+const test_stored_entry = 23;
+
+/// An archive of varied deflate entries (std's compressor at assorted levels,
+/// some incompressible), one stored and one encrypted entry, one deflate
+/// payload that does not parse, and one whose CRC disagrees with its content.
+fn testArchive(a: std.mem.Allocator) ![]u8 {
+	const flate = std.compress.flate;
+	const words = [_][]const u8{ "class", "public", "static", "void", "return", "import", "java", "lang", "String", "int", "final", "new", "this", "null", "\n", "    ", "{", "}", ";", "(", ")" };
+	const levels = [_]flate.Compress.Options{ .level_1, .level_4, .level_6, .level_9 };
+	var prng = std.Random.DefaultPrng.init(0x5eed);
+	const random = prng.random();
+	var body: std.ArrayList(u8) = .empty;
+	var directory: std.ArrayList(u8) = .empty;
+	const entries = 36;
+	for (0..entries) |k| {
+		var content: std.ArrayList(u8) = .empty;
+		const size = 200 + random.uintLessThan(usize, 1000);
+		while (content.items.len < size) switch (k % 4) {
+			0, 1 => try content.appendSlice(a, words[random.uintLessThan(usize, words.len)]),
+			2 => try content.print(a, "{d},{d};", .{ random.uintLessThan(u16, 1000), content.items.len }),
+			else => try content.append(a, if (k % 8 == 3) random.int(u8) else 'a' + random.uintLessThan(u8, 4)),
+		};
+		var method: u16 = ZIP_METHOD_DEFLATE;
+		var flags: u16 = 0;
+		var crc = std.hash.Crc32.hash(content.items);
+		var data: []const u8 = undefined;
+		if (k == test_stored_entry) {
+			method = 0;
+			data = content.items;
+		} else if (k == test_malformed_entry) {
+			data = "\x07\xff\xff\x00"; // Final block of the reserved type 3.
+		} else {
+			var compressed: std.Io.Writer.Allocating = try .initCapacity(a, 64);
+			var window: [flate.max_window_len]u8 = undefined;
+			var compressor = try flate.Compress.init(&compressed.writer, &window, .raw, levels[k % levels.len]);
+			try compressor.writer.writeAll(content.items);
+			try compressor.finish();
+			data = compressed.written();
+			if (k == test_bad_crc_entry) crc ^= 1;
+			if (k == test_encrypted_entry) flags = ZIP_FLAG_ENCRYPTED;
+		}
+		const name = try std.fmt.allocPrint(a, "entry{d:0>2}", .{k});
+		var lfh: [30]u8 = @splat(0);
+		@memcpy(lfh[0..4], &ZIP_LFH_SIG);
+		wrint_le(u16, &lfh, 4, 20);
+		wrint_le(u16, &lfh, 6, flags);
+		wrint_le(u16, &lfh, 8, method);
+		wrint_le(u32, &lfh, 14, crc);
+		wrint_le(u32, &lfh, 18, @intCast(data.len));
+		wrint_le(u32, &lfh, 22, @intCast(content.items.len));
+		wrint_le(u16, &lfh, 26, @intCast(name.len));
+		var cdh: [46]u8 = @splat(0);
+		@memcpy(cdh[0..4], &ZIP_CDH_SIG);
+		wrint_le(u16, &cdh, 4, 20);
+		wrint_le(u16, &cdh, 6, 20);
+		@memcpy(cdh[8..28], lfh[6..26]);
+		wrint_le(u16, &cdh, 28, @intCast(name.len));
+		wrint_le(u32, &cdh, 42, @intCast(body.items.len));
+		try body.appendSlice(a, &lfh);
+		try body.appendSlice(a, name);
+		try body.appendSlice(a, data);
+		try directory.appendSlice(a, &cdh);
+		try directory.appendSlice(a, name);
+	}
+	var end: [22]u8 = @splat(0);
+	@memcpy(end[0..4], &ZIP_EOCD_SIG);
+	wrint_le(u16, &end, 8, entries);
+	wrint_le(u16, &end, 10, entries);
+	wrint_le(u32, &end, 12, @intCast(directory.items.len));
+	wrint_le(u32, &end, 16, @intCast(body.items.len));
+	return std.mem.concat(a, u8, &.{ body.items, directory.items, &end });
+}
+
+/// `optimize` as one loop on the calling thread, sharing the caller's
+/// accumulator: the oracle for the divided form.
+fn testOptimizeInOrder(a: std.mem.Allocator, in: []const u8, options: deflate.Options) ![]const u8 {
+	const arc = try parseZipMembers(a, in);
+	var changed = false;
+	for (arc.entries) |*e| {
+		if (!isUnit(e.*)) continue;
+		var out: std.ArrayList(u8) = .empty;
+		const result = deflate.optimize(a, &out, e.data, options, .crc32) catch |err| switch (err) {
+			error.VerificationFailed => return err,
+			else => continue,
+		};
+		if (result.checksum != e.crc32 or result.decoded_size != e.uncomp_size) continue;
+		if (out.items.len < e.data.len) {
+			e.new_data = out.items;
+			changed = true;
+		}
+	}
+	if (!changed) return in;
+	const result = try assembleZipMembers(a, arc);
+	return if (result.len > in.len) in else result;
+}
+
+fn expectEqualStats(expected: deflate.ExploreStats, actual: deflate.ExploreStats) !void {
+	inline for (@typeInfo(deflate.ExploreStats).@"struct".field_names) |name|
+		try std.testing.expectEqual(@field(expected, name), @field(actual, name));
+}
+
+test "ZIP entries on lent threads give the calling thread's bytes and counters" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const archive = try testArchive(a);
+	const original = try parseZipMembers(a, archive);
+	for ([_]bool{ true, false }) |reparse| {
+		var in_order: deflate.ExploreStats = .{};
+		const expected = try testOptimizeInOrder(a, archive, .{ .reparse = reparse, .stats = &in_order });
+		try std.testing.expect(expected.len < archive.len);
+		try std.testing.expect(in_order.reads[0] != 0 and in_order.peak_search_bytes != 0);
+		var alone: deflate.ExploreStats = .{};
+		test_entries_elsewhere.store(0, .monotonic);
+		try std.testing.expectEqualSlices(u8, expected, try optimize(a, archive, .{ .reparse = reparse, .stats = &alone }, false));
+		try std.testing.expectEqual(@as(usize, 0), test_entries_elsewhere.load(.monotonic));
+		try expectEqualStats(in_order, alone);
+		const result = try parseZipMembers(a, expected);
+		var improved: usize = 0;
+		for (original.entries, result.entries, 0..) |before, after, k| {
+			switch (k) {
+				test_malformed_entry, test_bad_crc_entry, test_encrypted_entry, test_stored_entry =>
+					try std.testing.expectEqualSlices(u8, before.data, after.data),
+				else => improved += @intFromBool(after.data.len < before.data.len),
+			}
+		}
+		try std.testing.expect(improved >= 20);
+		for ([_]usize{ 1, 4 }) |limit| {
+			var pool: deflate.pool.Pool = .init(limit);
+			defer pool.deinit();
+			// Reparsing costs about ten times as much per run; the threading is the same.
+			for (0..@as(usize, if (reparse) 3 else 10)) |_| {
+				var stats: deflate.ExploreStats = .{};
+				const got = try optimize(a, archive, .{ .reparse = reparse, .stats = &stats, .helpers = &pool }, false);
+				try std.testing.expectEqualSlices(u8, expected, got);
+				try expectEqualStats(in_order, stats);
+			}
+		}
+		try std.testing.expect(test_entries_elsewhere.load(.monotonic) != 0);
+	}
+}
+
+test "ZIP: a failed verification is returned with any pool" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const archive = try testArchive(a);
+	defer test_failing_unit.store(std.math.maxInt(usize), .monotonic);
+	for ([_]usize{ 0, 3, 31 }) |unit| {
+		test_failing_unit.store(unit, .monotonic);
+		try std.testing.expectError(error.VerificationFailed, optimize(a, archive, .{ .reparse = false }, false));
+		for ([_]usize{ 1, 4 }) |limit| {
+			var pool: deflate.pool.Pool = .init(limit);
+			defer pool.deinit();
+			try std.testing.expectError(error.VerificationFailed, optimize(a, archive, .{ .reparse = false, .helpers = &pool }, false));
+		}
+	}
 }
 
 pub fn count(data: []const u8) !measure.Statistics {

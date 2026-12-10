@@ -2,6 +2,7 @@
 //! Container framing and file policy live in the format modules.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
 const common = @import("deflcommon.zig");
 const deflasm = @import("deflasm.zig");
@@ -16,6 +17,7 @@ const MAX_CL_SEQ = encoding.MAX_CL_SEQ;
 const clHeaderBits = encoding.clHeaderBits;
 const trim = encoding.trim;
 const boundary = @import("deflboundary.zig");
+pub const pool = @import("deflpool.zig");
 
 const Block = deflasm.Block;
 const Huff = deflasm.Huff;
@@ -312,6 +314,23 @@ pub const ExploreStats = struct {
 	full_ties: usize = 0,
 	agree: [3]usize = .{ 0, 0, 0 },
 	disagree: [3]usize = .{ 0, 0, 0 },
+
+	/// Add the counters of searches that ran elsewhere, as if they had run on
+	/// this accumulator: sums, except the peak, which is a maximum.
+	pub fn merge(self: *ExploreStats, other: ExploreStats) void {
+		const info = @typeInfo(ExploreStats).@"struct";
+		inline for (info.field_names, info.field_types) |name, field_type| {
+			const mine = &@field(self, name);
+			const theirs = @field(other, name);
+			if (comptime std.mem.eql(u8, name, "peak_search_bytes")) {
+				mine.* = @max(mine.*, theirs);
+			} else if (field_type == usize) {
+				mine.* += theirs;
+			} else for (mine, theirs) |*m, t| {
+				m.* += t;
+			}
+		}
+	}
 };
 pub const FeedbackOrder = feedback.Order;
 /// Completion ordering and admission policy; defaults bound the production search.
@@ -4106,6 +4125,362 @@ fn checkOffsetFree(options: Options, a: std.mem.Allocator, cfg: *std.heap.ArenaA
 	}
 }
 
+fn isEmptyBlock(b: Block) bool {
+	return switch (b.body) {
+		.stored => |data| data.len == 0,
+		.huff => |h| h.tokens.len == 0,
+	};
+}
+
+/// Keep the last `WINDOW_SIZE` bytes of the stream decoded so far, `raw` last.
+fn foldWindow(window: *[common.WINDOW_SIZE]u8, wlen: *usize, raw: []const u8) void {
+	const size = common.WINDOW_SIZE;
+	if (raw.len >= size) {
+		@memcpy(window, raw[raw.len - size ..]);
+		wlen.* = size;
+	} else {
+		const keep = @min(wlen.*, size - raw.len);
+		if (keep < wlen.*) std.mem.copyForwards(u8, window[0..keep], window[wlen.* - keep .. wlen.*]);
+		@memcpy(window[keep .. keep + raw.len], raw);
+		wlen.* = keep + raw.len;
+	}
+}
+
+/// First-pass block searches run ahead of the stream driver on threads lent
+/// through `Options.helpers`.
+///
+/// This is a memo of `optimizeBlock(options, block, prior, offset)` that other
+/// threads fill early; the sequential driver remains the definition of the
+/// output. A block's output bit offset is known only once every earlier block
+/// is emitted, so a pool thread searches it at its offset in the input. The
+/// driver uses that result only at the same offset, or when the search reports
+/// `offset_free` (identical at all eight offsets); in every other case it
+/// searches the block itself, exactly as without helpers. A result's counters
+/// travel with it and reach the caller's `ExploreStats` only when it is used.
+///
+/// A scanner (a second reader with its own window) parses blocks ahead of the
+/// driver. Each later block the driver will certainly search becomes a task
+/// that owns its parse and a copy of its prior window. Scanning pauses while a
+/// task waits to be claimed, and while the outstanding tasks hold `max_bytes`.
+///
+/// Pool threads claim only tasks after the driver's current block: a thread
+/// that took that one would make the driver wait for work it was about to do.
+/// A pool thread is woken by whoever leaves a claimable task behind, after a
+/// claim, a release or a scan; one wake creates at most one thread, so the
+/// threads in use follow the tasks on hand, and a stream of one block creates
+/// none. The driver never waits for a task that is not running: it takes an
+/// unclaimed one over and searches it itself.
+const Ahead = struct {
+	const State = enum { ready, running, done, taken };
+
+	const Task = struct {
+		/// Holds `block`, `prior` and `result`; freed once the task is `taken`.
+		arena: std.heap.ArenaAllocator,
+		index: usize,
+		/// The block's bit offset in the input, at which it is searched.
+		offset: u3,
+		block: Block,
+		prior: []const u8,
+		state: State = .ready,
+		failed: bool = false,
+		result: OptResult = undefined,
+		stats: ExploreStats = .{},
+		/// `arena`'s capacity as last measured, included in `Ahead.bytes`.
+		bytes: usize,
+		/// Test builds: searched by the driver while it waited for another task.
+		by_driver: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+	};
+
+	/// Bytes the outstanding tasks' arenas may hold before scanning pauses.
+	/// This is how far threads may run past a slow block at the driver's
+	/// position before they idle: finished results wait there until the driver
+	/// arrives. A count of tasks bounds the same thing worse (measured on a
+	/// 588-block PNG with 16 threads: 6.8 s at 32 tasks, 4.3 s at this bound
+	/// alone). It does not bound the process: each running search has its own
+	/// working set, far larger than its task.
+	const max_bytes = 64 << 20;
+
+	work: pool.Pool.Work = .{ .run = help },
+	helpers: *pool.Pool,
+	/// The driver's options without its counters: each task has its own.
+	options: Options,
+	fresh: ?[]const bool,
+	mutex: pool.Mutex = .{},
+	/// Broadcast whenever a task finishes.
+	finished: pool.Condition = .{},
+	/// The driver's current block, as of the last `begin`.
+	driver: usize = 0,
+	// The scanner, read and written under `mutex`.
+	reader: common.BitReader = undefined,
+	window: [common.WINDOW_SIZE]u8 = undefined,
+	wlen: usize = 0,
+	/// Index of the next block the scanner parses.
+	next: usize = 0,
+	/// The final block has been scanned, or scanning failed. A failure creates
+	/// no task: the driver reaches the same input and reports it itself.
+	ended: bool = false,
+	/// Decoded bytes of the block being scanned, for the window only.
+	scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+	/// Tasks not yet released, in index order.
+	tasks: std.ArrayList(*Task) = .empty,
+	bytes: usize = 0,
+
+	/// Whether a pass with these options may search ahead: it has threads to
+	/// borrow, and no caller's memo or feedback session, neither of which may
+	/// be shared between threads.
+	fn usable(options: Options) bool {
+		return options.helpers != null and options.memo == null and options.feedback_session == null and !options.check_offset_free;
+	}
+
+	/// Called at the top of the driver's iteration for block `index`, before it
+	/// parses it, until it returns an `Ahead`: one scanning from the driver's
+	/// position and offered to the pool. Null while the pool has no thread to
+	/// lend, at the cost of one atomic load, or when allocation fails; the
+	/// pass then runs exactly as without helpers. Heap-allocated so its
+	/// address is stable and the driver's frame does not grow.
+	fn start(options: Options, fresh: ?[]const bool, reader: common.BitReader, index: usize, window: []const u8) ?*Ahead {
+		const helpers = options.helpers.?;
+		if (helpers.capacity() == 0) return null;
+		const self = std.heap.page_allocator.create(Ahead) catch return null;
+		var task_options = options;
+		task_options.stats = null;
+		task_options.helpers = null;
+		self.* = .{ .helpers = helpers, .options = task_options, .fresh = fresh, .reader = reader, .wlen = window.len,
+			.next = index, .driver = index };
+		@memcpy(self.window[0..window.len], window);
+		helpers.offer(&self.work);
+		return self;
+	}
+
+	/// Return once no pool thread is inside `help`; free every task.
+	fn destroy(self: *Ahead) void {
+		self.helpers.withdraw(&self.work);
+		for (self.tasks.items) |task| {
+			std.debug.assert(task.state != .running);
+			if (task.state != .taken) task.arena.deinit();
+			std.heap.page_allocator.destroy(task);
+		}
+		self.tasks.deinit(std.heap.page_allocator);
+		self.scratch.deinit();
+		std.heap.page_allocator.destroy(self);
+	}
+
+	/// Called at the top of the driver's iteration for block `index`, after
+	/// `start`. Releases the tasks before `index`, whose results the driver no
+	/// longer references (its own per-block scratch is reset at the same
+	/// point), and scans ahead.
+	fn begin(self: *Ahead, index: usize) void {
+		self.mutex.lock();
+		self.driver = index;
+		var released: usize = 0;
+		for (self.tasks.items) |task| {
+			if (task.index >= index) break;
+			// The driver searches every block that has a task, and leaves
+			// `take` only once the task is no longer running.
+			if (task.state == .ready or task.state == .running) @panic("block searched ahead was passed without being taken");
+			if (task.state == .done) self.discard(task);
+			std.heap.page_allocator.destroy(task);
+			released += 1;
+		}
+		self.tasks.replaceRangeAssumeCapacity(0, released, &.{});
+		self.refill();
+		const more = self.claimable();
+		self.mutex.unlock();
+		if (more) self.helpers.wake(&self.work);
+	}
+
+	/// The result of searching block `index` at `offset` after `prior`, if a
+	/// thread has computed one that is valid there; null means the driver
+	/// searches the block itself. A returned result stays valid until the
+	/// next `begin`. Its counters are added to `stats`.
+	fn take(self: *Ahead, index: usize, prior: []const u8, offset: u3, stats: ?*ExploreStats) ?OptResult {
+		self.mutex.lock();
+		std.debug.assert(index == self.driver);
+		while (!self.ended and self.next <= index) self.scan();
+		const task = for (self.tasks.items) |task| {
+			if (task.index == index) break task;
+		} else {
+			self.mutex.unlock();
+			return null;
+		};
+		// A cheap tripwire against the scanner drifting from the driver.
+		if (!std.mem.eql(u8, task.prior, prior)) @panic("block scanned ahead has another prior window than the driver's");
+		while (true) switch (task.state) {
+			.ready => {
+				countAhead("claimed");
+				self.discard(task);
+				self.refill();
+				const more = self.claimable();
+				self.mutex.unlock();
+				if (more) self.helpers.wake(&self.work);
+				return null;
+			},
+			.running => {
+				const other = self.claim() orelse {
+					self.finished.wait(&self.mutex);
+					continue;
+				};
+				self.refill();
+				const more = self.claimable();
+				self.mutex.unlock();
+				if (more) self.helpers.wake(&self.work);
+				countAhead("helped");
+				if (builtin.is_test) other.by_driver = true;
+				self.search(other);
+				self.mutex.lock();
+				self.finish(other);
+			},
+			.done => {
+				if (task.failed or (task.offset != offset and !task.result.offset_free)) {
+					if (!task.failed) countAhead("discarded");
+					self.discard(task);
+					self.mutex.unlock();
+					return null;
+				}
+				if (builtin.is_test) {
+					if (task.by_driver) countAhead("taken_own") else countAhead("taken");
+				}
+				if (stats) |s| s.merge(task.stats);
+				const result = task.result;
+				self.mutex.unlock();
+				return result;
+			},
+			.taken => unreachable,
+		};
+	}
+
+	/// `Pool.Work.run`: claim the first claimable task and search it.
+	fn help(work: *pool.Pool.Work) bool {
+		const self: *Ahead = @fieldParentPtr("work", work);
+		self.mutex.lock();
+		self.refill();
+		const task = self.claim() orelse {
+			self.mutex.unlock();
+			return false;
+		};
+		self.refill();
+		const more = self.claimable();
+		self.mutex.unlock();
+		if (more) self.helpers.wake(&self.work);
+		self.search(task);
+		self.mutex.lock();
+		self.finish(task);
+		self.mutex.unlock();
+		return true;
+	}
+
+	/// Without the mutex: the task is `running` and only its claimant touches it.
+	/// An error leaves the search to the driver, which reports it on its own thread.
+	fn search(self: *Ahead, task: *Task) void {
+		var options = self.options;
+		options.stats = &task.stats;
+		var sub = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+		defer sub.deinit();
+		var states = [_]std.heap.ArenaAllocator{ .init(std.heap.page_allocator), .init(std.heap.page_allocator) };
+		defer for (&states) |*state| state.deinit();
+		task.result = optimizeBlock(options, task.arena.allocator(), &sub, &states, task.block, task.prior, task.offset) catch {
+			task.failed = true;
+			return;
+		};
+	}
+
+	// The rest run under `mutex`.
+
+	fn claim(self: *Ahead) ?*Task {
+		for (self.tasks.items) |task| {
+			if (task.state != .ready or task.index <= self.driver) continue;
+			task.state = .running;
+			return task;
+		}
+		return null;
+	}
+
+	fn finish(self: *Ahead, task: *Task) void {
+		std.debug.assert(task.state == .running);
+		task.state = .done;
+		const bytes = task.arena.queryCapacity();
+		self.bytes = self.bytes - task.bytes + bytes;
+		task.bytes = bytes;
+		self.finished.broadcast();
+	}
+
+	/// Free a task the driver has passed; it stays listed until released.
+	fn discard(self: *Ahead, task: *Task) void {
+		std.debug.assert(task.state == .ready or task.state == .done);
+		task.arena.deinit();
+		self.bytes -= task.bytes;
+		task.bytes = 0;
+		task.state = .taken;
+	}
+
+	/// Whether `claim` would find a task.
+	fn claimable(self: *const Ahead) bool {
+		for (self.tasks.items) |task| {
+			if (task.state == .ready and task.index > self.driver) return true;
+		}
+		return false;
+	}
+
+	/// Scan until a task waits to be claimed, within `max_bytes`.
+	fn refill(self: *Ahead) void {
+		while (!self.ended and !self.claimable() and self.bytes < max_bytes) self.scan();
+	}
+
+	/// Parse the next block and fold it into the scanner's window, exactly as
+	/// the driver will; make it a task if it lies after the driver's current
+	/// block and the driver will certainly search it.
+	/// The driver's other reason to search a block, `storedWinsAtOffset`,
+	/// depends on the output offset and stays with the driver.
+	fn scan(self: *Ahead) void {
+		std.debug.assert(!self.ended);
+		const index = self.next;
+		self.next += 1;
+		const offset: u3 = @intCast(self.reader.pos() & 7);
+		var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+		var kept = false;
+		defer if (!kept) arena.deinit();
+		const block = deflasm.parseBlock(&self.reader, arena.allocator()) catch return self.stop();
+		if (block.is_last) self.ended = true;
+		// The driver skips empty blocks; their decoded bytes leave the window unchanged.
+		if (isEmptyBlock(block)) return;
+		const wanted = index > self.driver and (if (self.fresh) |f| index >= f.len or f[index] or block.body == .stored else true);
+		const prior = if (wanted) arena.allocator().dupe(u8, self.window[0..self.wlen]) catch return self.stop() else &.{};
+		defer _ = self.scratch.reset(.free_all);
+		const program = ir.Program.decode(self.scratch.allocator(), block, self.window[0..self.wlen]) catch return self.stop();
+		foldWindow(&self.window, &self.wlen, program.raw());
+		if (!wanted) return;
+		self.tasks.ensureUnusedCapacity(std.heap.page_allocator, 1) catch return self.stop();
+		const task = std.heap.page_allocator.create(Task) catch return self.stop();
+		task.* = .{ .arena = arena, .index = index, .offset = offset, .block = block, .prior = prior, .bytes = arena.queryCapacity() };
+		kept = true;
+		self.tasks.appendAssumeCapacity(task);
+		self.bytes += task.bytes;
+	}
+
+	fn stop(self: *Ahead) void {
+		self.ended = true;
+	}
+};
+
+/// Test builds only: how the driver used `Ahead` tasks, over every pass.
+const AheadCounts = struct {
+	/// Results used, searched by a pool thread.
+	taken: std.atomic.Value(usize) = .init(0),
+	/// Results used, searched by the driver while it waited for another task.
+	taken_own: std.atomic.Value(usize) = .init(0),
+	/// Finished results not valid at the driver's offset.
+	discarded: std.atomic.Value(usize) = .init(0),
+	/// Tasks the driver found unclaimed and searched itself.
+	claimed: std.atomic.Value(usize) = .init(0),
+	/// Tasks the driver searched while it waited for another.
+	helped: std.atomic.Value(usize) = .init(0),
+};
+var ahead_counts: AheadCounts = .{};
+
+fn countAhead(comptime field: []const u8) void {
+	if (builtin.is_test) _ = @field(ahead_counts, field).fetchAdd(1, .monotonic);
+}
+
 /// Streaming loop with one reader and one writer.
 /// Each block is parsed and optimized in per-block scratch, folded into the
 /// 32 KB window, and either emitted or added to the pending Huffman run. Memory
@@ -4166,16 +4541,19 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 	var last_header: ?usize = null;
 	var run: HuffmanRun = .{};
 	defer run.deinit();
+	const helped = first_pass and Ahead.usable(options);
+	var ahead: ?*Ahead = null;
+	defer if (ahead) |searches| searches.destroy();
 	var index: usize = 0;
 	while (true) : (index += 1) {
 		_ = scratch.reset(SCRATCH_RESET);
+		if (helped) {
+			if (ahead == null) ahead = Ahead.start(options, fresh, r, index, window[0..wlen]);
+			if (ahead) |searches| searches.begin(index);
+		}
 		const source_offset: u3 = @intCast(r.pos() & 7);
 		const b = try deflasm.parseBlock(&r, scratch.allocator());
-		const empty = switch (b.body) {
-			.stored => |data| data.len == 0,
-			.huff => |h| h.tokens.len == 0,
-		};
-		if (empty) {
+		if (isEmptyBlock(b)) {
 			if (!b.is_last) continue;
 			if (run.blocks != 0) {
 				run.is_last = true;
@@ -4196,6 +4574,9 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		// starting offset changed. Stored blocks may be newly lowered chunks.
 		const search_it = if (fresh) |f| (index >= f.len or f[index] or b.body == .stored or try storedWinsAtOffset(b, offset)) else (first_pass or b.body == .stored or offset != source_offset);
 		var res: OptResult = if (search_it) found: {
+			if (ahead) |searches| {
+				if (searches.take(index, window[0..wlen], offset, options.stats)) |result| break :found result;
+			}
 			const found = try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], offset);
 			if (options.check_offset_free and found.offset_free)
 				try checkOffsetFree(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], offset, found);
@@ -4213,17 +4594,8 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 			last_header = emitted.last_header;
 			run.joined = run.joined or emitted.split;
 		}
-		// Fold this block's decoded raw into the rolling window (keep the last
-		// <=WINDOW bytes) before the next iteration's reset frees res.raw.
-		if (res.raw.len >= WINDOW) {
-			@memcpy(window[0..WINDOW], res.raw[res.raw.len - WINDOW ..]);
-			wlen = WINDOW;
-		} else {
-			const keep = @min(wlen, WINDOW - res.raw.len);
-			if (keep < wlen) std.mem.copyForwards(u8, window[0..keep], window[wlen - keep .. wlen]);
-			@memcpy(window[keep .. keep + res.raw.len], res.raw);
-			wlen = keep + res.raw.len;
-		}
+		// Before the next iteration's reset frees res.raw.
+		foldWindow(&window, &wlen, res.raw);
 		if (b.is_last) {
 			if (!try run.emit(options, &w, &cfg_scratch, &states)) {
 				try deflasm.finishDeflate(&w, res.block);
@@ -4407,6 +4779,152 @@ test "offset-free searches give one result at every offset" {
 	try std.testing.expect(free_random > 0);
 }
 
+/// A stream whose first-pass searches are offset-sensitive and whose offsets
+/// move: dynamic text blocks with matches into earlier blocks; fixed blocks of
+/// 24..33 literals at or above 144, where fixed and stored cost about the same
+/// and the offset decides; incompressible and compressible stored blocks,
+/// whose savings shift what follows; empty blocks of each type; and pairs of
+/// short fixed blocks that join and cause a later pass.
+fn aheadStream(a: std.mem.Allocator) ![]const u8 {
+	var prng = std.Random.DefaultPrng.init(0xa4ead);
+	const random = prng.random();
+	var decoded: std.ArrayList(u8) = .empty;
+	var blocks: std.ArrayList(Block) = .empty;
+	const encoder = (Options{}).encoder();
+	const count = 56;
+	for (0..count) |i| {
+		const is_last = i == count - 1;
+		var tokens: std.ArrayList(Token) = .empty;
+		const block: Block = switch (i % 8) {
+			0, 3 => text: {
+				const target = random.intRangeAtMost(usize, 60, 400);
+				var produced: usize = 0;
+				while (produced < target) {
+					if (decoded.items.len >= 3 and random.uintLessThan(u8, 4) == 0) {
+						const distance = random.intRangeAtMost(usize, 1, @min(decoded.items.len, common.WINDOW_SIZE));
+						const length = random.intRangeAtMost(u16, 3, 30);
+						try tokens.append(a, .{ .match = .{ .length = length, .distance = @intCast(distance) } });
+						for (0..length) |_| try decoded.append(a, decoded.items[decoded.items.len - distance]);
+						produced += length;
+					} else {
+						const byte = "etaoinshrdlu "[random.uintLessThan(usize, 13)];
+						try tokens.append(a, .{ .lit = byte });
+						try decoded.append(a, byte);
+						produced += 1;
+					}
+				}
+				break :text try encoder.complete(a, tokens.items, is_last, .{});
+			},
+			1, 5 => crossing: {
+				for (0..random.intRangeAtMost(usize, 24, 33)) |_| {
+					const byte = random.intRangeAtMost(u8, 144, 255);
+					try tokens.append(a, .{ .lit = byte });
+					try decoded.append(a, byte);
+				}
+				break :crossing fixedHuffBlock(tokens.items, is_last);
+			},
+			2 => stored: {
+				const bytes = try a.alloc(u8, random.intRangeAtMost(usize, 20, 120));
+				if (i % 16 == 2) {
+					random.bytes(bytes);
+				} else for (bytes, 0..) |*byte, k| byte.* = "abcabcabd"[k % 9];
+				try decoded.appendSlice(a, bytes);
+				break :stored .{ .is_last = is_last, .body = .{ .stored = bytes } };
+			},
+			4 => switch (i / 8 % 3) {
+				0 => .{ .is_last = is_last, .body = .{ .stored = &.{} } },
+				1 => fixedHuffBlock(&.{}, is_last),
+				else => try encoder.complete(a, &.{}, is_last, .{}),
+			},
+			6, 7 => short: {
+				for ("joined!") |byte| {
+					try tokens.append(a, .{ .lit = byte });
+					try decoded.append(a, byte);
+				}
+				break :short fixedHuffBlock(tokens.items, is_last);
+			},
+			else => unreachable,
+		};
+		try blocks.append(a, block);
+	}
+	var out: std.ArrayList(u8) = .empty;
+	try deflasm.assembleDeflate(a, &out, blocks.items);
+	const check = try deflasm.parseDeflate(a, out.items);
+	std.debug.assert(check.len == count);
+	return out.items;
+}
+
+/// Panics unless stopped within its deadline: a deadlock fails the test
+/// instead of hanging it.
+const AheadWatchdog = struct {
+	armed: std.atomic.Value(bool) = .init(true),
+	thread: std.Thread = undefined,
+
+	fn now() u64 {
+		var t: std.os.linux.timespec = undefined;
+		std.debug.assert(std.os.linux.errno(std.os.linux.clock_gettime(.MONOTONIC, &t)) == .SUCCESS);
+		return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+	}
+
+	fn start(dog: *AheadWatchdog, seconds: u64) !void {
+		dog.thread = try std.Thread.spawn(.{}, watch, .{ dog, now() + seconds * std.time.ns_per_s });
+	}
+
+	fn watch(dog: *AheadWatchdog, deadline: u64) void {
+		const span: std.os.linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+		while (dog.armed.load(.monotonic)) {
+			if (now() > deadline) @panic("watchdog: searches ahead made no progress before the deadline");
+			_ = std.os.linux.nanosleep(&span, null);
+		}
+	}
+
+	fn stop(dog: *AheadWatchdog) void {
+		dog.armed.store(false, .monotonic);
+		dog.thread.join();
+	}
+};
+
+test "blocks searched ahead on lent threads give the sequential output and counters" {
+	if (builtin.os.tag != .linux) return error.SkipZigTest;
+	var dog: AheadWatchdog = .{};
+	try dog.start(600);
+	defer dog.stop();
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const input = try aheadStream(a);
+	const taken = ahead_counts.taken.load(.monotonic);
+	const discarded = ahead_counts.discarded.load(.monotonic);
+	// `fresh` masks come from boundary search; the third mode takes that path.
+	for ([_]Options{ .{}, .{ .reparse = false }, .{ .boundary_search = true } }) |mode| {
+		var expected_stats: ExploreStats = .{};
+		var sequential = mode;
+		sequential.stats = &expected_stats;
+		var expected: std.ArrayList(u8) = .empty;
+		_ = try optimize(a, &expected, input, sequential, .none);
+		try std.testing.expect(expected_stats.reads[0] + expected_stats.reads[1] + expected_stats.reads[2] > 0);
+		for ([_]usize{ 1, 3 }) |limit| {
+			var helpers = pool.Pool.init(limit);
+			defer helpers.deinit();
+			// Schedules vary between runs.
+			for (0..20) |_| {
+				var stats: ExploreStats = .{};
+				var pooled = mode;
+				pooled.stats = &stats;
+				pooled.helpers = &helpers;
+				var out: std.ArrayList(u8) = .empty;
+				defer out.deinit(a);
+				_ = try optimize(a, &out, input, pooled, .none);
+				try std.testing.expectEqualSlices(u8, expected.items, out.items);
+				try std.testing.expectEqualDeep(expected_stats, stats);
+			}
+		}
+	}
+	// Results from other threads were used, and some were refused for their offset.
+	try std.testing.expect(ahead_counts.taken.load(.monotonic) > taken);
+	try std.testing.expect(ahead_counts.discarded.load(.monotonic) > discarded);
+}
+
 test "preserved encoding costs and deep copies agree with assembly" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
@@ -4554,6 +5072,11 @@ pub const Options = struct {
 	memo: ?*OptimizerMemo = null,
 	/// Accumulate across calls when supplied; otherwise counters are discarded.
 	stats: ?*ExploreStats = null,
+	/// Threads the caller lends to this call, for work that divides: the
+	/// output is the same with any number of them, including none (null).
+	/// Unused when `memo` or `feedback_session` is supplied, since neither
+	/// may be shared between threads.
+	helpers: ?*pool.Pool = null,
 	/// Diagnostic: repeat each offset-free first-pass block search at the
 	/// other seven offsets and panic unless every result is identical.
 	/// Multiplies the work by up to eight; outputs are unchanged.
