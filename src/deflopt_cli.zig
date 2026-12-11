@@ -519,9 +519,9 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 }
 
 fn printExploreStats(source: []const u8, s: deflopt.ExploreStats) void {
-	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} memory_stops={d} input={s}\n", .{
+	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} memory_stops={d} fixed_parse_records={d} multi_start_literal={d} multi_start_fixed={d} input={s}\n", .{
 		s.reads[0], s.reads[1], s.reads[2], s.hits[0], s.hits[1], s.hits[2], s.confirms, s.confirm_gains, s.rounds, s.full_ties,
-		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, s.memory_stops, source,
+		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, s.memory_stops, s.fixed_parse_records, s.multi_start_literal, s.multi_start_fixed, source,
 	});
 }
 
@@ -564,11 +564,16 @@ const HELP =
 	\\  --discard-unsafe-chunks  omit unknown unsafe PNG chunks when needed (default: off)
 	\\  --report-format   report automatically detected type on stderr
 	\\  --fast            skip LZ77 reparsing; retain tree/token re-encoding
-	\\  --slow            add boundary search and 64 extra steps per starting point
-	\\                    combines with --fast for boundary search without reparsing
+	\\  --slow            add boundary search, multi-start and 64 extra steps per
+	\\                    starting point; combines with --fast for boundary search
+	\\                    without reparsing
 	\\  --boundary-search / --no-boundary-search  enable / disable
-	\\  --god             boundary search and reparse/feedback continuations until exhaustion
-	\\                    or until memory runs short: its memory grows with the work done
+	\\  --multi-start / --no-multi-start  also search each block from all literals
+	\\                    and from its best fixed-code parse, keep the smallest
+	\\                    (up to 3x the time; default: off, on with --slow/--god)
+	\\  --god             boundary search, multi-start and reparse/feedback continuations
+	\\                    until exhaustion or until memory runs short: its memory
+	\\                    grows with the work done
 	\\  --padding WHERE   zero-pad literal tables on every evaluated candidate
 	\\                    (candidates, default) or once on each block's result
 	\\                    (record): faster on blocks with few length symbols;
@@ -650,6 +655,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 		} else if (args.flag("--slow") or args.flag("--god")) {
 			options.stream.search_budget = if (args.flag("--god")) null else deflopt.SLOW_SEARCH_BUDGET;
 			options.stream.boundary_search = true;
+			options.stream.multi_start = true;
 		} else if (option(&args, "--search-budget", "")) |value| {
 			options.stream.search_budget = std.fmt.parseInt(usize, value, 10) catch
 				usageExit("error: --search-budget expects a non-negative integer, got {s}", .{value});
@@ -666,6 +672,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			options.stream.boundary_search = true;
 		} else if (args.flag("--no-boundary-search")) {
 			options.stream.boundary_search = false;
+		} else if (args.flag("--multi-start")) {
+			options.stream.multi_start = true;
+		} else if (args.flag("--no-multi-start")) {
+			options.stream.multi_start = false;
 		} else if (option(&args, "--boundary-slack", "")) |value| {
 			options.stream.boundary_slack = std.fmt.parseInt(u32, value, 10) catch
 				usageExit("error: --boundary-slack expects a non-negative integer, got {s}", .{value});

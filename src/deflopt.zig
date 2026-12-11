@@ -306,6 +306,13 @@ pub const ExploreStats = struct {
 	/// Block searches whose extended work ended at `Options.search_memory`
 	/// or on `Options.memory_pressure`.
 	memory_stops: usize = 0,
+	/// Block searches whose fixed-code parse (`BlockSearch.fixedParse`)
+	/// became the record.
+	fixed_parse_records: usize = 0,
+	/// Blocks whose `Options.multi_start` result came from the all-literal
+	/// start, and from the fixed-parse start.
+	multi_start_literal: usize = 0,
+	multi_start_fixed: usize = 0,
 	reads: [3]usize = .{ 0, 0, 0 },
 	hits: [3]usize = .{ 0, 0, 0 },
 	confirms: usize = 0,
@@ -2465,8 +2472,31 @@ fn blockCost(offset: u3, block: Block) !i64 {
 /// A bounded search may walk uphill. Only its retained record is accepted,
 /// and restarting the whole search from each record closes external reruns.
 const REPARSE_MAX_RAW = 1024 * 1024;
+/// Largest decoded block `Options.multi_start` searches again from other starts.
+const MULTI_START_MAX_RAW = REPARSE_MAX_RAW;
+/// Largest decoded block `BlockSearch.fixedParse` is tried on. A fixed block
+/// wins only where a dynamic header costs more than the fixed code wastes,
+/// so on small blocks; on large ones the parse would be one more DP for
+/// nothing. With this bound at 65,536 the parse became the record on 3 of
+/// 3,262 corpus blocks up to 64 KiB (blocks/, stratified by decoded size, 441
+/// of them above 16 KiB), at 264, 264 and 1,040 bytes. Of the 60,000
+/// `tools/compare_sf_optimum.py` targets, at most 299 bytes each, it made
+/// 127 outputs smaller from zlib level-9 input and 521 from stored input.
+const FIXED_PARSE_MAX_RAW = 4096;
 const REPARSE_ROUNDS = 8;
 const FEEDBACK_EVALUATIONS = 16;
+
+/// The cheapest parse of `graph` under the fixed code: its literal/length
+/// lengths and five-bit distances, priced exactly as `fixedCost` charges.
+fn fixedPriceParse(a: std.mem.Allocator, graph: ir.Graph) ![]Token {
+	const fixed = fixedHuffBlock(&.{}, false).body.huff;
+	const prices = try reparse.prices(.{}, a, fixed, .{}, 0, @splat(false));
+	const parsed = reparse.parse(a, graph, prices) catch |err| switch (err) {
+		error.NonFiniteCost => @panic("fixed-code prices are finite"),
+		error.OutOfMemory => return error.OutOfMemory,
+	};
+	return parsed.tokens;
+}
 
 fn blockBytes(a: std.mem.Allocator, block: Block) ![]const u8 {
 	var out: std.ArrayList(u8) = .empty;
@@ -2940,6 +2970,8 @@ const BlockSearch = struct {
 	memory_limit: bool = false,
 	/// `retained()` when extended work first ran.
 	extended_from: ?usize = null,
+	/// Whether `fixedParse` has run; it runs at most once per search.
+	fixed_parsed: bool = false,
 	/// Whether a stored price could have decided anything in this search. Set
 	/// from the start for a stored input, whose own price depends on `offset`,
 	/// and for a caller's memo, whose projection cache replays reads that were
@@ -3300,6 +3332,28 @@ const BlockSearch = struct {
 		return true;
 	}
 
+	/// Record the cheapest single fixed block, the match graph's shortest path
+	/// under the fixed code's prices; true if that is a new record. Reparsing
+	/// otherwise prices by the trees of the state it starts from, so a search
+	/// whose states are all dynamic or stored never tries this parse. Fixed
+	/// blocks win only on small blocks (`FIXED_PARSE_MAX_RAW`).
+	fn fixedParse(self: *BlockSearch) !bool {
+		if (self.fixed_parsed) return false;
+		self.fixed_parsed = true;
+		const raw_len = self.program.raw().len;
+		if (!self.options.reparse or !self.options.fixed_parse or raw_len < 3 or raw_len > FIXED_PARSE_MAX_RAW) return false;
+		if (self.edges == null) self.edges = try reparse.candidatesOwned(self.program);
+		const sa = self.scratch.allocator();
+		const candidate = fixedHuffBlock(try fixedPriceParse(sa, self.edges.?), self.input.is_last);
+		// Compared before recording: a candidate that loses must not enter the
+		// candidate table or schedule work, so that it changes nothing at all.
+		if (try blockCost(self.offset, candidate) >= self.bits(self.best)) return false;
+		const id = try self.record(try blockBytes(sa, candidate));
+		std.debug.assert(id == self.best);
+		self.stats.fixed_parse_records += 1;
+		return true;
+	}
+
 	fn start(self: *BlockSearch, id: usize, parent: ?*Agenda) !void {
 		const fresh = try self.a.create(Agenda);
 		fresh.* = .{ .parent = parent, .seed = id, .incumbent = id, .feedback_start = self.feedback_jobs.items.len };
@@ -3344,6 +3398,14 @@ const BlockSearch = struct {
 				// a second call starting from the padded block can find more, and
 				// the output must be a fixed point of this one.
 				if (self.options.padding == .record and live.parent == null and try self.pad()) continue;
+				// Then, once, the fixed-code parse. Tried only after the search
+				// has converged, a candidate that is not strictly cheaper than
+				// the record leaves the search exactly as it would be without
+				// it; one that is gets its own agenda like any new record. The
+				// parse depends only on the block's bytes and history, so a
+				// second call on the output meets the same candidate and finds
+				// it no cheaper: the output stays a fixed point.
+				if (live.parent == null and try self.fixedParse()) continue;
 				self.work_limit = self.work_limit or !live.pending.empty();
 				// Child agendas append their jobs while the parent is suspended.
 				self.releaseFeedback(live.feedback_start);
@@ -3382,8 +3444,29 @@ const BlockSearch = struct {
 /// modes take the second formula there. Not covered: extended work
 /// (`search_budget` other than 0) grows past this without bound, and
 /// `MemoryPressure.high` stops it instead.
+///
+/// `multi_start` runs up to three searches one after another, so a block's
+/// peak is the largest of theirs, and the all-literal start is the heavy one
+/// on large blocks: 292 of the samples below pass the default formula. Its
+/// slope of 256 bytes per decoded byte, never below the default's, is fitted
+/// from above too, not derived: peak RSS at `-j1` of `--multi-start` over 900
+/// single-block inputs up to `REPARSE_MAX_RAW` (the 300 largest of blocks/,
+/// 166,987 to 910,552 bytes, and 600 at random from the rest), less the same
+/// 2.5 MB. No sample exceeds it; the smallest slope that covers them all is
+/// 212. The largest per bucket in MB, default and multi-start from the same
+/// runs, and the samples closest to the formula:
+///
+///     decoded up to  4 KiB  32 KiB  128 KiB  256 KiB  512 KiB  1 MiB
+///     default         18     14      22       42       68      108
+///     --multi-start   19     17      31       62      120      210
+///
+///     2,328 bytes: 18.5 MB (0.86)  194,842 bytes: 61.5 MB (0.87)
+///     893,211 bytes: 209.6 MB (0.84)
 fn expectedBytes(options: Options, raw_len: usize) usize {
-	if (options.reparse and raw_len <= REPARSE_MAX_RAW) return (20 << 20) + 112 * raw_len;
+	if (options.reparse and raw_len <= REPARSE_MAX_RAW) {
+		const per_byte: usize = if (options.multi_start and raw_len <= MULTI_START_MAX_RAW) 256 else 112;
+		return (20 << 20) + per_byte * raw_len;
+	}
 	return (12 << 20) +| 2 *| raw_len;
 }
 
@@ -3398,8 +3481,86 @@ fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.Aren
 	return searchBlock(options, alloc, sub, states, block, program, offset);
 }
 
-/// The block search proper. The caller holds the block's reservation, if any.
+/// The block search proper, with `Options.multi_start`'s further searches.
+/// The caller holds the block's reservation, if any.
 fn searchBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, program: ir.Program, offset: u3) !OptResult {
+	var best = try searchFrom(options, alloc, sub, states, block, program, offset);
+	const raw = program.raw();
+	if (!options.multi_start or !options.reparse or raw.len < 3 or raw.len > MULTI_START_MAX_RAW) return best;
+	// Each further search starts from another encoding of the same bytes and
+	// is a whole block search of its own: its own candidate table, agendas
+	// and (unless the caller supplies one) memo. The first search is
+	// therefore exactly the search without this option, and every search is
+	// determined by its start, the bytes, history and offset. An alternative
+	// result replaces the incumbent only when strictly cheaper, in the order
+	// literal, fixed-parse. A second call from the output repeats the same
+	// further searches, which found nothing cheaper than that output, so the
+	// output is a fixed point when the first search's is.
+	var inner = options;
+	inner.multi_start = false;
+	// Each start lives only as long as its own search: a literal start is
+	// eight bytes per decoded byte.
+	for (0..2) |i| {
+		var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+		defer arena.deinit();
+		const sa = arena.allocator();
+		const tokens = if (i == 0) try litTokens(sa, raw) else tokens: {
+			const graph = try reparse.candidatesOwned(program);
+			defer reparse.freeOwned(graph);
+			break :tokens try fixedPriceParse(sa, graph);
+		};
+		const start = fixedHuffBlock(tokens, block.is_last);
+		// A start that is the input, or the literal start again (a parse
+		// without matches), would repeat a search.
+		if (sameFixedTokens(start, block) or (i == 1 and allLiterals(tokens))) continue;
+		const found = try searchFrom(inner, alloc, sub, states, start, program, offset);
+		const taken = found.bits < best.bits;
+		best = preferStart(best, found);
+		if (taken) if (options.stats) |stats| {
+			if (i == 0) stats.multi_start_literal += 1 else stats.multi_start_fixed += 1;
+		};
+	}
+	return best;
+}
+
+/// The incumbent, or `found` if strictly cheaper. Offset-free only if both
+/// searches were: a losing search whose result depends on the offset might
+/// win at another one.
+fn preferStart(incumbent: OptResult, found: OptResult) OptResult {
+	var result = if (found.bits < incumbent.bits) found else incumbent;
+	result.offset_free = incumbent.offset_free and found.offset_free;
+	return result;
+}
+
+test "a further start replaces the incumbent only when cheaper, and is offset-free only with it" {
+	const block = fixedHuffBlock(&.{}, true);
+	for ([_]i64{ 9, 10, 11 }) |bits| {
+		for ([_]bool{ false, true }) |incumbent_free| {
+			for ([_]bool{ false, true }) |found_free| {
+				const incumbent: OptResult = .{ .block = block, .raw = "incumbent", .bits = 10, .offset_free = incumbent_free };
+				const found: OptResult = .{ .block = block, .raw = "found", .bits = bits, .offset_free = found_free };
+				const result = preferStart(incumbent, found);
+				try std.testing.expectEqualStrings(if (bits < 10) "found" else "incumbent", result.raw);
+				try std.testing.expectEqual(@min(bits, 10), result.bits);
+				try std.testing.expectEqual(incumbent_free and found_free, result.offset_free);
+			}
+		}
+	}
+}
+
+fn allLiterals(tokens: []const Token) bool {
+	for (tokens) |token| if (token == .match) return false;
+	return true;
+}
+
+/// Whether `a` and `b` are both fixed blocks of the same tokens.
+fn sameFixedTokens(a: Block, b: Block) bool {
+	return a.body == .huff and a.body.huff.is_fixed and b.body == .huff and b.body.huff.is_fixed and
+		tokensEqual(a.body.huff.tokens, b.body.huff.tokens);
+}
+
+/// One block search from `block`.
+fn searchFrom(options: Options, alloc: std.mem.Allocator, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, program: ir.Program, offset: u3) !OptResult {
 	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer arena.deinit();
 	var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -4785,7 +4946,7 @@ test "offset-free searches give one result at every offset" {
 	// below 25 literals at every offset; from 26 to 32 the offset decides.
 	var high: [48]Token = undefined;
 	for (&high, 0..) |*token, i| token.* = .{ .lit = @intCast(144 + 2 * i) };
-	const modes = [_]Options{ .{ .reparse = false }, .{}, .{ .search_budget = 4 } };
+	const modes = [_]Options{ .{ .reparse = false }, .{}, .{ .search_budget = 4 }, .{ .multi_start = true } };
 	var crossings: usize = 0;
 	for (16..high.len + 1) |k| {
 		for (modes) |options| {
@@ -4832,6 +4993,7 @@ test "offset-free searches give one result at every offset" {
 		.{ .options = .{ .reparse = false }, .blocks = 600, .max_len = 4096 },
 		.{ .options = .{}, .blocks = 200, .max_len = 2048 },
 		.{ .options = .{ .search_budget = 4 }, .blocks = 60, .max_len = 512 },
+		.{ .options = .{ .multi_start = true }, .blocks = 100, .max_len = 1024 },
 	}) |sample| {
 		for (0..sample.blocks) |_| {
 			var block_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5177,12 +5339,21 @@ test "expected search bytes cover the measured peaks and grow with the block" {
 		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{}, row.size))) >= row.default * 1e6);
 		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{ .reparse = false }, row.size))) >= row.fast * 1e6);
 	}
+	// The multi-start samples closest to its estimate, in megabytes. It is
+	// never below the default estimate, and is the default's past the scope.
+	const multi = [_][2]f64{ .{ 2_328, 18.5 }, .{ 194_842, 61.5 }, .{ 893_211, 209.6 } };
+	for (multi) |row| try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{ .multi_start = true }, @intFromFloat(row[0])))) >= row[1] * 1e6);
+	var probe: usize = 0;
+	while (probe <= 2 * REPARSE_MAX_RAW) : (probe += 65_521)
+		try std.testing.expect(expectedBytes(.{ .multi_start = true }, probe) >= expectedBytes(.{}, probe));
+	try std.testing.expectEqual(expectedBytes(.{}, REPARSE_MAX_RAW + 1), expectedBytes(.{ .multi_start = true }, REPARSE_MAX_RAW + 1));
 	// Monotone within each formula; the default mode changes formula past the reparse scope.
 	const Range = struct { mode: Options, lo: usize, hi: usize };
 	const ranges = [_]Range{
 		.{ .mode = .{}, .lo = 0, .hi = REPARSE_MAX_RAW },
 		.{ .mode = .{}, .lo = REPARSE_MAX_RAW + 1, .hi = 4 << 20 },
 		.{ .mode = .{ .reparse = false }, .lo = 0, .hi = 4 << 20 },
+		.{ .mode = .{ .multi_start = true }, .lo = 0, .hi = REPARSE_MAX_RAW },
 	};
 	for (ranges) |range| {
 		var previous = expectedBytes(range.mode, range.lo);
@@ -5379,6 +5550,14 @@ pub const Options = struct {
 	/// extended work exactly as at `search_memory`. Null is no signal.
 	memory_pressure: ?*MemoryPressure = null,
 	reparse: bool = true,
+	/// Whether a reparsing block search tries the fixed-code parse
+	/// (`BlockSearch.fixedParse`). For tests that compare a search with and
+	/// without it; not exposed by the CLI or the C ABI.
+	fixed_parse: bool = true,
+	/// After the block search, search the block again from two other
+	/// encodings of its bytes, all literals and the fixed-code parse, and keep
+	/// a strictly cheaper result (`searchBlock`). Up to three times the work.
+	multi_start: bool = false,
 	boundary_search: bool = false,
 	boundary_slack: u32 = (boundary.Options{}).slack,
 	/// Minimum codewords in rebuilt distance trees: 0, 1 or 2.
@@ -5566,8 +5745,14 @@ test "continuations retain Huffman input when stored wins initial polishing" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
 	const a = arena.allocator();
-	var tokens: [512]Token = undefined;
-	for (&tokens, 0..) |*token, i| token.* = .{ .lit = @truncate(i) };
+	// Uniform random bytes, then a copy of their first 256 as fixed literals.
+	// Stored beats every literal encoding and the fixed parse with its one
+	// match (fixed literals average 8.44 bits); only a dynamic reparse that
+	// finds the match beats stored, and only extended work walks the input.
+	var tokens: [6256]Token = undefined;
+	var prng = std.Random.DefaultPrng.init(0x5704ed);
+	for (tokens[0..6000]) |*token| token.* = .{ .lit = prng.random().int(u8) };
+	for (tokens[6000..], tokens[0..256]) |*token, source| token.* = source;
 	const block: Block = .{ .is_last = true, .body = .{ .huff = .{
 		.is_fixed = true, .tokens = &tokens, .ll_lengths = &.{}, .dist_lengths = &.{},
 		.cl_lengths = @splat(0), .cl_entries = &.{},
@@ -5747,4 +5932,275 @@ test "a cached transition preserves another walk's remaining rounds" {
 	try std.testing.expect(resumed != null and resumed.? == .walk);
 	try std.testing.expectEqual(first.polish.state, resumed.?.walk.recipe.state);
 	try std.testing.expectEqual(1, resumed.?.walk.remaining);
+}
+
+/// Bytes for the fixed-parse tests: tiny alphabets at several code-length
+/// ranges, runs, and copies of earlier stretches (some of them long).
+fn fixedParseTestBytes(random: std.Random, out: []u8) void {
+	const sizes = [_]usize{ 1, 2, 3, 4, 16, 256 };
+	const bases = [_]u8{ 0, 100, 140, 250 };
+	const size = sizes[random.uintLessThan(usize, sizes.len)];
+	const base = bases[random.uintLessThan(usize, bases.len)];
+	var i: usize = 0;
+	while (i < out.len) {
+		if (i >= 3 and random.uintLessThan(u8, 4) == 0) {
+			const distance = 1 + random.uintLessThan(usize, i);
+			const length = @min(out.len - i, 3 + random.uintLessThan(usize, if (random.boolean()) 12 else 300));
+			for (0..length) |k| out[i + k] = out[i + k - distance];
+			i += length;
+		} else {
+			out[i] = @truncate(@as(usize, base) +% random.uintLessThan(usize, size));
+			i += 1;
+		}
+	}
+}
+
+/// The fewest fixed-code bits of any parse of `program`'s output: every
+/// position, every distance into the window (history included), every length
+/// from 3 to the match's own, by the RFC 1951 fixed code lengths.
+fn bruteFixedBits(a: std.mem.Allocator, program: ir.Program) !i64 {
+	const ll_bits = struct {
+		fn of(sym: usize) i64 {
+			return if (sym < 144) 8 else if (sym < 256) 9 else if (sym < 280) 7 else 8;
+		}
+	}.of;
+	const bytes = program.bytes;
+	const raw = program.raw();
+	const best = try a.alloc(i64, raw.len + 1);
+	@memset(best, std.math.maxInt(i64));
+	best[0] = 0;
+	for (0..raw.len) |i| {
+		const here = best[i];
+		best[i + 1] = @min(best[i + 1], here + ll_bits(raw[i]));
+		const pos = program.history + i;
+		for (1..@min(pos, common.WINDOW_SIZE) + 1) |distance| {
+			var length: usize = 0;
+			while (length < common.MAX_MATCH_LENGTH and i + length < raw.len and bytes[pos + length - distance] == bytes[pos + length]) length += 1;
+			if (length < 3) continue;
+			const dc = distCodeTable[distance];
+			for (3..length + 1) |n| {
+				const lc = lenCodeTable[n];
+				best[i + n] = @min(best[i + n], here + ll_bits(lc.code) + lc.extra + 5 + dc.extra);
+			}
+		}
+	}
+	return 3 + ll_bits(common.EOB) + best[raw.len];
+}
+
+test "fixed-price parse costs the brute-force fixed-code shortest path" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0xf1ced);
+	const random = prng.random();
+	var matched: usize = 0;
+	// Up to 3000 decoded bytes the matcher keeps every prefix occurrence, so
+	// its nearest longest source per distance symbol covers every (length,
+	// distance symbol) a fixed-code parse can use: there, equality must hold.
+	for (0..300) |trial| {
+		const raw = try a.alloc(u8, 3 + random.uintLessThan(usize, 257));
+		const history = try a.alloc(u8, if (trial % 3 == 0) 0 else random.uintLessThan(usize, 200));
+		fixedParseTestBytes(random, history);
+		fixedParseTestBytes(random, raw);
+		const program = try ir.Program.init(a, raw, history);
+		const tokens = try fixedPriceParse(a, try reparse.candidatesForProgram(a, program));
+		program.check(fixedHuffBlock(tokens, true));
+		try std.testing.expectEqual(try bruteFixedBits(a, program), fixedCost(tokens, false));
+		for (tokens) |token| matched += @intFromBool(token == .match);
+	}
+	// Distances at the window's edge, through history only.
+	for (0..4) |_| {
+		const history = try a.alloc(u8, common.WINDOW_SIZE);
+		random.bytes(history);
+		const raw = try a.alloc(u8, 60);
+		for (raw, 0..) |*b, i| b.* = history[i + 2 * random.uintLessThan(usize, 20)];
+		const program = try ir.Program.init(a, raw, history);
+		const tokens = try fixedPriceParse(a, try reparse.candidatesForProgram(a, program));
+		program.check(fixedHuffBlock(tokens, true));
+		try std.testing.expectEqual(try bruteFixedBits(a, program), fixedCost(tokens, false));
+	}
+	try std.testing.expect(matched > 500);
+}
+
+test "fixed-price parse inherits the matcher's prefix cap above 3000 bytes" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	// A two-letter string, 10,000 two-letter filler bytes, the string again.
+	// Every three-byte prefix of the second copy has more than 1024 nearer
+	// occurrences in the filler, which match about twenty bytes at most; the
+	// first copy is older than all of them, so the graph omits it.
+	var prng = std.Random.DefaultPrng.init(0xcab);
+	const random = prng.random();
+	const raw = try a.alloc(u8, 10400);
+	for (raw) |*b| b.* = if (random.boolean()) 'a' else 'b';
+	@memcpy(raw[10200..], raw[0..200]);
+	const program = try ir.Program.init(a, raw, &.{});
+	const tokens = try fixedPriceParse(a, try reparse.candidatesForProgram(a, program));
+	// The graph's own parse of everything before the copy, then that copy.
+	const head = try ir.Program.init(a, raw[0..10200], &.{});
+	var direct: std.ArrayList(Token) = .empty;
+	try direct.appendSlice(a, try fixedPriceParse(a, try reparse.candidatesForProgram(a, head)));
+	try direct.append(a, .{ .match = .{ .length = 200, .distance = 10200 } });
+	program.check(fixedHuffBlock(direct.items, true));
+	try std.testing.expect(fixedCost(direct.items, false) + 100 < fixedCost(tokens, false));
+}
+
+/// A seeded test stream: an optional stored block of history, then the
+/// block, stored, fixed or dynamic, of literals or of greedy longest nearest
+/// matches as a fast encoder would choose (by `trial` modulo 5).
+fn searchTestStream(a: std.mem.Allocator, random: std.Random, trial: usize) ![]u8 {
+	const p: Polisher = .{};
+	const history = try a.alloc(u8, if (trial % 2 == 0) 0 else 1 + random.uintLessThan(usize, 300));
+	const raw = try a.alloc(u8, 3 + random.uintLessThan(usize, 300));
+	fixedParseTestBytes(random, history);
+	fixedParseTestBytes(random, raw);
+	const literals = try litTokens(a, raw);
+	const joined = try std.mem.concat(a, u8, &.{ history, raw });
+	var greedy: std.ArrayList(Token) = .empty;
+	var i: usize = 0;
+	while (i < raw.len) {
+		const pos = history.len + i;
+		var best: Token = .{ .lit = raw[i] };
+		var longest: usize = 2;
+		for (1..@min(pos, common.WINDOW_SIZE) + 1) |distance| {
+			var n: usize = 0;
+			while (n < common.MAX_MATCH_LENGTH and i + n < raw.len and joined[pos + n - distance] == joined[pos + n]) n += 1;
+			if (n > longest) {
+				longest = n;
+				best = .{ .match = .{ .length = @intCast(n), .distance = @intCast(distance) } };
+			}
+		}
+		try greedy.append(a, best);
+		i += if (best == .match) longest else 1;
+	}
+	const body: Block = switch (trial % 5) {
+		0 => .{ .is_last = true, .body = .{ .stored = raw } },
+		1 => fixedHuffBlock(literals, true),
+		2 => try p.encoder().complete(a, literals, true, .{}),
+		3 => fixedHuffBlock(greedy.items, true),
+		else => try p.encoder().complete(a, greedy.items, true, .{}),
+	};
+	var blocks: std.ArrayList(Block) = .empty;
+	if (history.len != 0) try blocks.append(a, .{ .is_last = false, .body = .{ .stored = history } });
+	try blocks.append(a, body);
+	var input: std.ArrayList(u8) = .empty;
+	try deflasm.assembleDeflate(a, &input, blocks.items);
+	return input.items;
+}
+
+const FixedParseTally = struct {
+	/// Inputs on which each reparsing mode (default, extended) took it.
+	taken: [2]usize = @splat(0),
+	untaken: usize = 0,
+
+	/// Optimize `input` with and without the fixed-code parse in each mode:
+	/// where it is not taken, the output and every counter must be the same.
+	fn compare(self: *FixedParseTally, a: std.mem.Allocator, input: []const u8) !void {
+		const modes = [_]Options{ .{}, .{ .search_budget = 4 }, .{ .reparse = false } };
+		for (modes, 0..) |mode, m| {
+			var stats: ExploreStats = .{};
+			var stats_off: ExploreStats = .{};
+			var with = mode;
+			with.stats = &stats;
+			var without = mode;
+			without.fixed_parse = false;
+			without.stats = &stats_off;
+			const on = try optimizeDeflateBytes(with, a, input);
+			const off = try optimizeDeflateBytes(without, a, input);
+			try std.testing.expect(inflateEql(input, on));
+			if (stats.fixed_parse_records == 0) {
+				try std.testing.expectEqualSlices(u8, off, on);
+				try std.testing.expectEqualDeep(stats_off, stats);
+				if (mode.reparse) self.untaken += 1;
+			} else {
+				try std.testing.expect(mode.reparse);
+				try std.testing.expect(on.len <= off.len);
+				try std.testing.expectEqualSlices(u8, on, try optimizeDeflateBytes(mode, a, on));
+				self.taken[m] += 1;
+			}
+		}
+	}
+};
+
+test "a search that does not take the fixed-code parse is unchanged by it" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var tally: FixedParseTally = .{};
+	// Targets whose best stream is one fixed block that the search reached
+	// only through this parse, as stored blocks and one as zlib level 9.
+	const witnesses = [_][]const u8{ "0101c80100c800c8ffc8000101c800c8010000", "ffffff60ffffff5fffffff5effff",
+		"e0f5f5f5f5e0f5f502e0e0f5e002e002f5", "6464db641717dbdb64176417171717db171717" };
+	for (witnesses) |hex| {
+		const raw = try std.fmt.hexToBytes(try a.alloc(u8, hex.len / 2), hex);
+		try tally.compare(a, try blockBytes(a, .{ .is_last = true, .body = .{ .stored = raw } }));
+	}
+	const zlib9 = "63643cc1c87082e1c4ff130c8c8c409a91810100";
+	try tally.compare(a, try std.fmt.hexToBytes(try a.alloc(u8, zlib9.len / 2), zlib9));
+	try std.testing.expectEqual(witnesses.len + 1, tally.taken[0]);
+
+	var prng = std.Random.DefaultPrng.init(0xf1ed);
+	const random = prng.random();
+	for (0..60) |trial| {
+		try tally.compare(a, try searchTestStream(a, random, trial));
+	}
+	try std.testing.expect(tally.untaken >= 100);
+}
+
+/// Bits of a raw DEFLATE stream up to its end, before final byte padding.
+fn streamBits(a: std.mem.Allocator, stream: []const u8) !usize {
+	const blocks = try deflasm.parseDeflate(a, stream);
+	var out: std.ArrayList(u8) = .empty;
+	var writer = common.BitWriter.init(&out, a);
+	for (blocks) |b| try deflasm.assembleBlock(&writer, b);
+	return writer.totalBits();
+}
+
+test "multi-start keeps the first search and takes only strictly cheaper starts" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0x5747);
+	const random = prng.random();
+	var wins: [2]usize = @splat(0);
+	var unchanged: usize = 0;
+	var memo = try OptimizerMemo.init(std.testing.allocator, 64);
+	defer memo.deinit();
+	// Two 272-byte corpus blocks (blocks/071360ba…, blocks/3c75cc41…): the
+	// first ends smaller from all literals, the second from the fixed parse.
+	const witnesses = [_][]const u8{
+		"63609446010c0cd24c28409afe02a2fcac2802c252e2ccc802825252227cec080116612920104052c1c12d2625c1856c06a7a4140f8aa16c42bc206bd1bccf0800",
+		"8dcdd10e80200805508ab26b1a16ffffb18db998d44bf7c5ed7011224f52d585866801248c0368ad47046077b07a00ad39b7008521e07962832472dac81bcff200bdeb2b7fe0f5875db944b6feacf4c90d",
+	};
+	for (0..witnesses.len + 100) |trial| {
+		const input = if (trial < witnesses.len)
+			try std.fmt.hexToBytes(try a.alloc(u8, witnesses[trial].len / 2), witnesses[trial])
+		else try searchTestStream(a, random, trial);
+		for ([_]Options{ .{}, .{ .search_budget = 4 } }) |mode| {
+			var stats: ExploreStats = .{};
+			var with = mode;
+			with.multi_start = true;
+			const off = try optimizeDeflateBytes(mode, a, input);
+			with.stats = &stats;
+			const on = try optimizeDeflateBytes(with, a, input);
+			try std.testing.expect(inflateEql(input, on));
+			if (stats.multi_start_literal + stats.multi_start_fixed == 0) {
+				// The first search is the search without the option.
+				try std.testing.expectEqualSlices(u8, off, on);
+				unchanged += 1;
+			} else try std.testing.expect(try streamBits(a, on) < try streamBits(a, off));
+			with.stats = null;
+			try std.testing.expectEqualSlices(u8, on, try optimizeDeflateBytes(with, a, on));
+			// The searches may share a caller's memo, warm from earlier inputs:
+			// it changes how fast, not what, they find.
+			with.memo = &memo;
+			try std.testing.expectEqualSlices(u8, on, try optimizeDeflateBytes(with, a, input));
+			if (trial == 0) try std.testing.expectEqual(1, stats.multi_start_literal);
+			if (trial == 1) try std.testing.expectEqual(1, stats.multi_start_fixed);
+			wins[0] += stats.multi_start_literal;
+			wins[1] += stats.multi_start_fixed;
+		}
+	}
+	try std.testing.expect(wins[0] > 0 and wins[1] > 0 and unchanged > 100);
 }
