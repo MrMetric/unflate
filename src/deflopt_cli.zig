@@ -712,7 +712,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			fdPrint(1, "{s}", .{@import("deflversion.zig").text});
 			return;
 		} else if (args.flag("-h") or args.flag("--help")) {
-			fdPrint(1, HELP, .{});
+			// Not fdPrint: the text is longer than its buffer.
+			writeAllFd(1, HELP) catch {};
 			return;
 		} else if (option(&args, "--input", "-i")) |value| {
 			in_path = value;
