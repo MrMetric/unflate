@@ -1225,7 +1225,7 @@ const UNIFORM_DIST_FOURS: [16]u8 = @splat(4);
 /// [1] and [1, 1] force HCLEN 18 and a CL codeword that a literal/length code
 /// without 1-bit codewords needs for nothing else, while a run of a length the
 /// header already sends, or of one earlier in the HCLEN order, costs a repeat
-/// code or two (ticket 69741f4d7d: 8 bits on a 13-byte block).
+/// code or two (8 bits on one 13-byte block).
 ///
 /// Not among `emptyDistCandidates`: every matchless completion in the search
 /// would be priced by them, which changes the search's path, and not always

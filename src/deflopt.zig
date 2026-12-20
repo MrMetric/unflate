@@ -2539,18 +2539,18 @@ const MULTI_START_MAX_RAW = REPARSE_MAX_RAW;
 /// wins only where a dynamic header costs more than the fixed code wastes,
 /// so on small blocks; on large ones the parse would be one more DP for
 /// nothing. With this bound at 65,536 the parse became the record on 3 of
-/// 3,262 corpus blocks up to 64 KiB (blocks/, stratified by decoded size, 441
-/// of them above 16 KiB), at 264, 264 and 1,040 bytes. Of the 60,000
-/// `tools/compare_sf_optimum.py` targets, at most 299 bytes each, it made
-/// 127 outputs smaller from zlib level-9 input and 521 from stored input.
+/// 3,262 corpus blocks up to 64 KiB (stratified by decoded size, 441 of them
+/// above 16 KiB), at 264, 264 and 1,040 bytes. Of 60,000 seeded targets of at
+/// most 299 bytes each, it made 127 outputs smaller from zlib level-9 input
+/// and 521 from stored input.
 const FIXED_PARSE_MAX_RAW = 4096;
 
 /// Coded literal/length symbols up to which `BlockSearch.uniformDistance` does
 /// its full work without reparsing. A polish of a 200-symbol code takes about
 /// 5 ms and the step runs up to four, against the 4 to 10 ms of a whole
 /// `--fast` search of a 2 KiB block; at 32 symbols the step adds about 1% to
-/// `--fast` over 4,000 corpus blocks and keeps every exact optimum of the
-/// ticket's small targets. With reparsing the same work is under 1% of the
+/// `--fast` over 4,000 corpus blocks and keeps every exact optimum in
+/// `uniform_dist_cases`. With reparsing the same work is under 1% of the
 /// search and is not bounded.
 const UNIFORM_FAST_MAX_SYMBOLS = 32;
 
@@ -3388,7 +3388,7 @@ const BlockSearch = struct {
 	/// if that produced a new record. Padding changes no codeword, so this
 	/// mode keeps it out of the search's working states, where a padded,
 	/// cheaper intermediate displaces routes to smaller results and the span
-	/// search runs on every evaluated configuration (ticket dc338c43a3).
+	/// search runs on every evaluated configuration.
 	fn pad(self: *BlockSearch) !bool {
 		const sa = self.scratch.allocator();
 		const record_block = try self.block(self.best);
@@ -3609,7 +3609,7 @@ const BlockSearch = struct {
 
 /// Bytes one block search of the ordinary schedule is expected to hold at its
 /// peak, for `MemoryPressure.reserve`. Fitted from above to measurements: peak
-/// RSS at `-j1` of 1,182 single-block inputs (the 300 largest of blocks/ and
+/// RSS at `-j1` of 1,182 single-block inputs (the 300 largest corpus blocks and
 /// 900 at random), less the 2.5 MB an idle process holds. No sample exceeds
 /// it. The largest per decoded-size bucket, in MB rounded up, and the two
 /// samples that came closest to the default formula:
@@ -3633,7 +3633,7 @@ const BlockSearch = struct {
 /// on large blocks: 292 of the samples below pass the default formula. Its
 /// slope of 256 bytes per decoded byte, never below the default's, is fitted
 /// from above too, not derived: peak RSS at `-j1` of `--multi-start` over 900
-/// single-block inputs up to `REPARSE_MAX_RAW` (the 300 largest of blocks/,
+/// single-block inputs up to `REPARSE_MAX_RAW` (the 300 largest corpus blocks,
 /// 166,987 to 910,552 bytes, and 600 at random from the rest), less the same
 /// 2.5 MB. No sample exceeds it; the smallest slope that covers them all is
 /// 212. The largest per bucket in MB, default and multi-start from the same
@@ -6392,7 +6392,7 @@ test "a search that does not take the uniform distance codes or the dynamic form
 	try std.testing.expect(dynamic.untaken >= 60);
 }
 
-/// Two corpus blocks (blocks/0f3547635dbf197c…, blocks/1caea08dc0e44910…; 506
+/// Two corpus blocks (SHA-256 0f3547635dbf197c… and 1caea08dc0e44910…; 506
 /// and 600 bytes) that arrive and end as fixed blocks unless their tokens are
 /// tried under polished dynamic codes: 622 to 592 bits and 629 to 613.
 const fixed_as_dynamic_witnesses = [_][]const u8{
@@ -6400,8 +6400,8 @@ const fixed_as_dynamic_witnesses = [_][]const u8{
 	"6360800226513060644007a21ccc40c0298a29c10a9260a58a041b48820d8b84301f1088604a409dcb844b028b3f7858808097b6fec029c1cf0e040254f1872037100891128854f4072748828bb03f00",
 };
 
-/// Ticket 69741f4d7d. Each size is the minimum over every stream of complete
-/// codes (`deflmin solve --class complete`).
+/// Each size is the proven minimum over every stream of complete codes, from
+/// the exact solver deflmin, which is not among the exported sources.
 const uniform_dist_cases = [_]struct { hex: []const u8, bits: usize }{
 	// Four 2-bit distance codes beside four 2-bit literal/length codes:
 	// HCLEN 16 and a two-symbol CL code. With [1, 1], 125.
@@ -6458,7 +6458,7 @@ test "multi-start keeps the first search and takes only strictly cheaper starts"
 	var unchanged: usize = 0;
 	var memo = try OptimizerMemo.init(std.testing.allocator, 64);
 	defer memo.deinit();
-	// Two 272-byte corpus blocks (blocks/071360ba…, blocks/3c75cc41…): the
+	// Two 272-byte corpus blocks (SHA-256 071360ba… and 3c75cc41…): the
 	// first ends smaller from all literals, the second from the fixed parse.
 	const witnesses = [_][]const u8{
 		"63609446010c0cd24c28409afe02a2fcac2802c252e2ccc802825252227cec080116612920104052c1c12d2625c1856c06a7a4140f8aa16c42bc206bd1bccf0800",
