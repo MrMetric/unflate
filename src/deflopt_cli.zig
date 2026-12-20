@@ -519,9 +519,9 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 }
 
 fn printExploreStats(source: []const u8, s: deflopt.ExploreStats) void {
-	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} memory_stops={d} fixed_parse_records={d} multi_start_literal={d} multi_start_fixed={d} input={s}\n", .{
+	fdPrint(2, "explore-stats reads={d}/{d}/{d} hits={d}/{d}/{d} confirms={d} confirm_gains={d} rounds={d} full_ties={d} agree_single={d} disagree_single={d} agree_assemble={d} disagree_assemble={d} frontier_steps={d} frontier_states={d} frontier_limited={d} frontier_exhausted={d} peak_search_bytes={d} memory_stops={d} fixed_parse_records={d} uniform_dist_records={d} fixed_as_dynamic_records={d} multi_start_literal={d} multi_start_fixed={d} input={s}\n", .{
 		s.reads[0], s.reads[1], s.reads[2], s.hits[0], s.hits[1], s.hits[2], s.confirms, s.confirm_gains, s.rounds, s.full_ties,
-		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, s.memory_stops, s.fixed_parse_records, s.multi_start_literal, s.multi_start_fixed, source,
+		s.agree[1], s.disagree[1], s.agree[2], s.disagree[2], s.frontier_steps, s.frontier_states, s.frontier_limited, s.frontier_exhausted, s.peak_search_bytes, s.memory_stops, s.fixed_parse_records, s.uniform_dist_records, s.fixed_as_dynamic_records, s.multi_start_literal, s.multi_start_fixed, source,
 	});
 }
 

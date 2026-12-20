@@ -1214,6 +1214,25 @@ pub fn emptyDistCandidates(floor: u8) []const []const u8 {
 	};
 }
 
+const UNIFORM_DIST_TWOS: [4]u8 = @splat(2);
+const UNIFORM_DIST_THREES: [8]u8 = @splat(3);
+const UNIFORM_DIST_FOURS: [16]u8 = @splat(4);
+
+/// The uniform complete distance codes, 2^m codewords of m bits, as other
+/// distance codes for a block without matches; legal at every floor. They are
+/// longer sequences than `emptyDistCandidates` and can still give a shorter
+/// header: code length 1 is CL symbol 1, second to last in the HCLEN order, so
+/// [1] and [1, 1] force HCLEN 18 and a CL codeword that a literal/length code
+/// without 1-bit codewords needs for nothing else, while a run of a length the
+/// header already sends, or of one earlier in the HCLEN order, costs a repeat
+/// code or two (ticket 69741f4d7d: 8 bits on a 13-byte block).
+///
+/// Not among `emptyDistCandidates`: every matchless completion in the search
+/// would be priced by them, which changes the search's path, and not always
+/// for the better. The optimizer tries them once a block search has converged
+/// (`BlockSearch.uniformDistance` in deflopt.zig).
+pub const uniform_dist_codes = [_][]const u8{ &UNIFORM_DIST_TWOS, &UNIFORM_DIST_THREES, &UNIFORM_DIST_FOURS };
+
 /// CL encoding for a matchless block. Evaluate every candidate distance tree
 /// the floor allows, keep the cheaper header; tie prefers the earlier
 /// candidate ([0] at level 0).

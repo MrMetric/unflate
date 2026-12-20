@@ -309,6 +309,10 @@ pub const ExploreStats = struct {
 	/// Block searches whose fixed-code parse (`BlockSearch.fixedParse`)
 	/// became the record.
 	fixed_parse_records: usize = 0,
+	/// Records made by `BlockSearch.uniformDistance`.
+	uniform_dist_records: usize = 0,
+	/// Records made by `BlockSearch.fixedAsDynamic`.
+	fixed_as_dynamic_records: usize = 0,
 	/// Blocks whose `Options.multi_start` result came from the all-literal
 	/// start, and from the fixed-parse start.
 	multi_start_literal: usize = 0,
@@ -2044,16 +2048,13 @@ fn polishExactPass(p: Polisher, alloc: std.mem.Allocator, cost_scratch: *std.hea
 
 const PolishResult = struct { ll: []u8, dist: []u8 };
 
-/// Return the best exact snapshot of tree lengths, or null if no sweep
-/// improves the original. The caller compares the materialized block.
-fn polishLengths(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?PolishResult {
+/// Emissions of each symbol under the block's own trees, including the
+/// length-258 fallback to symbol 284 plus extra value 31.
+fn polishUses(alloc: std.mem.Allocator, h: Huff) !struct { ll: []u32, dist: []u32 } {
 	const ll = h.ll_lengths;
-	const dist = h.dist_lengths;
-	// Count actual emissions under this block's trees, including the
-	// length-258 fallback to symbol 284 plus extra value 31.
 	const llf = try alloc.alloc(u32, ll.len);
 	@memset(llf, 0);
-	const df = try alloc.alloc(u32, dist.len);
+	const df = try alloc.alloc(u32, h.dist_lengths.len);
 	@memset(df, 0);
 	const has285 = ll.len > 285 and ll[285] > 0;
 	for (h.tokens) |tok| switch (tok) {
@@ -2066,6 +2067,17 @@ fn polishLengths(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?PolishResult 
 		},
 	};
 	llf[common.EOB] += 1;
+	return .{ .ll = llf, .dist = df };
+}
+
+/// Return the best exact snapshot of tree lengths, or null if no sweep
+/// improves the original. The caller compares the materialized block.
+fn polishLengths(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?PolishResult {
+	const ll = h.ll_lengths;
+	const dist = h.dist_lengths;
+	const uses = try polishUses(alloc, h);
+	const llf = uses.ll;
+	const df = uses.dist;
 	if (p.memo) |memo| {
 		if (ll.len <= 288 and dist.len <= 32) {
 			const slot = memo.polishSlot(p.encoder(), ll, dist, llf, df) orelse
@@ -2110,19 +2122,76 @@ fn polishLengths(p: Polisher, alloc: std.mem.Allocator, h: Huff) !?PolishResult 
 // floor affect this search. Extra-bit payloads and token order contribute
 // constants.
 fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []const u8, dist_input: []const u8, llf: []const u32, df: []const u32) !?PolishResult {
-	const ll = try alloc.dupe(u8, ll_input);
-	const dist = try alloc.dupe(u8, dist_input);
-
 	// Cost-only CL builds use scratch reset after each call. Materialization
 	// belongs to polishedOf or optimizeBlockCfg.
 	const cost_scratch = LeafScratch.acquire();
 	defer LeafScratch.release();
 
+	var best: PolishBest = .{ .total = (try buildClCost(p, cost_scratch, ll_input, dist_input)).header_bits };
+	try polishFrom(p, alloc, cost_scratch, ll_input, dist_input, llf, df, &best);
+
+	if (best.ll == null) return null;
+	return .{ .ll = best.ll.?, .dist = best.dist.? };
+}
+
+/// The cheapest lengths for a block without matches among its ordinary polish
+/// and the uniform distance codes (`encoding.uniform_dist_codes`), or null if
+/// none is cheaper than the block.
+///
+/// Without matches the distance code carries no payload, so it is a free
+/// choice, and which code is cheapest depends on the literal/length code. One
+/// polish changes one section at a time and cannot trade [1, 1] for a run of
+/// the length the literal/length code is moving to, so the literal/length
+/// code is polished again beside a uniform code: beside each one if
+/// `thorough`, and otherwise only beside one whose header is cheaper before
+/// any polish, which is then a gain already.
+fn polishUniform(p: Polisher, alloc: std.mem.Allocator, h: Huff, thorough: bool) !?PolishResult {
+	const uses = try polishUses(alloc, h);
+	for (uses.dist) |f| std.debug.assert(f == 0);
+	// Memoized where the search has polished this block.
+	const ordinary = try polishLengths(p, alloc, h);
+
+	const cost_scratch = LeafScratch.acquire();
+	defer LeafScratch.release();
+	var best: PolishBest = .{ .total = (try buildClCost(p, cost_scratch, h.ll_lengths, h.dist_lengths)).header_bits };
+	if (ordinary) |r| {
+		var total = (try buildClCost(p, cost_scratch, r.ll, r.dist)).header_bits;
+		for (uses.ll, h.ll_lengths, 0..) |f, before, sym| {
+			const after: i64 = if (sym < r.ll.len) r.ll[sym] else 0;
+			total += @as(i64, f) * (after - before);
+		}
+		std.debug.assert(total < best.total);
+		best = .{ .total = total, .ll = r.ll, .dist = r.dist };
+	}
+	const ordinary_total = best.total;
+
+	const no_uses: [30]u32 = @splat(0);
+	for (encoding.uniform_dist_codes) |cand| {
+		if (std.mem.eql(u8, cand, trim(h.dist_lengths, 1))) continue;
+		const start = (try buildClCost(p, cost_scratch, h.ll_lengths, cand)).header_bits;
+		if (start < best.total) {
+			best = .{ .total = start, .ll = try alloc.dupe(u8, h.ll_lengths), .dist = try alloc.dupe(u8, cand) };
+		}
+		if (thorough or start < ordinary_total) {
+			try polishFrom(p, alloc, cost_scratch, h.ll_lengths, cand, uses.ll, no_uses[0..cand.len], &best);
+		}
+	}
+	if (best.ll == null) return null;
+	return .{ .ll = best.ll.?, .dist = best.dist.? };
+}
+
+/// The cheapest exact total seen (header bits plus payload change from the
+/// input lengths) and its lengths; null lengths while that is the input itself.
+const PolishBest = struct { total: i64, ll: ?[]u8 = null, dist: ?[]u8 = null };
+
+/// One polish from the given lengths. Snapshots go to `best` only when
+/// strictly cheaper than what it holds, so an earlier start keeps a tie.
+fn polishFrom(p: Polisher, alloc: std.mem.Allocator, cost_scratch: *std.heap.ArenaAllocator, ll_input: []const u8, dist_input: []const u8, llf: []const u32, df: []const u32, best: *PolishBest) !void {
+	const ll = try alloc.dupe(u8, ll_input);
+	const dist = try alloc.dupe(u8, dist_input);
+
 	var built = try buildClCost(p, cost_scratch, ll, dist);
-	var best_total = built.header_bits;
 	var clc = try polishClCosts(&built.cl_lengths);
-	var best_ll: ?[]u8 = null;
-	var best_dist: ?[]u8 = null;
 	var cur_dp: i64 = 0;
 
 	// Phase A: keep snapshots from the swap/triple walk before trying
@@ -2146,10 +2215,8 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 		built = try buildClCost(p, cost_scratch, ll, dist);
 		const ex = built.header_bits;
 		clc = try polishClCosts(&built.cl_lengths);
-		if (ex + cur_dp < best_total) {
-			best_total = ex + cur_dp;
-			best_ll = try alloc.dupe(u8, ll);
-			best_dist = try alloc.dupe(u8, dist);
+		if (ex + cur_dp < best.total) {
+			best.* = .{ .total = ex + cur_dp, .ll = try alloc.dupe(u8, ll), .dist = try alloc.dupe(u8, dist) };
 		}
 		if (!improved) break;
 	}
@@ -2186,10 +2253,8 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 			built = try buildClCost(p, cost_scratch, tl, td);
 			const ex = built.header_bits;
 			clc = try polishClCosts(&built.cl_lengths);
-			if (ex + cur_dp < best_total) {
-				best_total = ex + cur_dp;
-				best_ll = try alloc.dupe(u8, tl);
-				best_dist = try alloc.dupe(u8, td);
+			if (ex + cur_dp < best.total) {
+				best.* = .{ .total = ex + cur_dp, .ll = try alloc.dupe(u8, tl), .dist = try alloc.dupe(u8, td) };
 			}
 			if (!improved) break;
 		}
@@ -2200,14 +2265,10 @@ fn polishLengthsFromFreqs(p: Polisher, alloc: std.mem.Allocator, ll_input: []con
 			@memcpy(dist, found.sv);
 		}
 		cur_dp = found.dp;
-		if (found.total < best_total) {
-			best_total = found.total;
-			best_ll = try alloc.dupe(u8, trim(ll, common.EOB + 1));
-			best_dist = try alloc.dupe(u8, trim(dist, 1));
+		if (found.total < best.total) {
+			best.* = .{ .total = found.total, .ll = try alloc.dupe(u8, trim(ll, common.EOB + 1)), .dist = try alloc.dupe(u8, trim(dist, 1)) };
 		}
 	}
-	if (best_ll == null) return null;
-	return .{ .ll = best_ll.?, .dist = best_dist.? };
 }
 
 // ── Joint stream×tree coordinate descent ────
@@ -2483,6 +2544,20 @@ const MULTI_START_MAX_RAW = REPARSE_MAX_RAW;
 /// `tools/compare_sf_optimum.py` targets, at most 299 bytes each, it made
 /// 127 outputs smaller from zlib level-9 input and 521 from stored input.
 const FIXED_PARSE_MAX_RAW = 4096;
+
+/// Coded literal/length symbols up to which `BlockSearch.uniformDistance` does
+/// its full work without reparsing. A polish of a 200-symbol code takes about
+/// 5 ms and the step runs up to four, against the 4 to 10 ms of a whole
+/// `--fast` search of a 2 KiB block; at 32 symbols the step adds about 1% to
+/// `--fast` over 4,000 corpus blocks and keeps every exact optimum of the
+/// ticket's small targets. With reparsing the same work is under 1% of the
+/// search and is not bounded.
+const UNIFORM_FAST_MAX_SYMBOLS = 32;
+
+/// What `encoding.headerBitCost` counts in every header: the block type, HLIT,
+/// HDIST, HCLEN and the four CL code lengths always sent. A loose lower bound
+/// on a dynamic header, for screening only.
+const MIN_DYNAMIC_HEADER_BITS = 17 + 4 * 3;
 const REPARSE_ROUNDS = 8;
 const FEEDBACK_EVALUATIONS = 16;
 
@@ -2970,6 +3045,10 @@ const BlockSearch = struct {
 	memory_limit: bool = false,
 	/// `retained()` when extended work first ran.
 	extended_from: ?usize = null,
+	/// The record `uniformDistance` last worked from; it runs once per record.
+	uniform_tried: ?usize = null,
+	/// The same for `fixedAsDynamic`.
+	dynamic_tried: ?usize = null,
 	/// Whether `fixedParse` has run; it runs at most once per search.
 	fixed_parsed: bool = false,
 	/// Whether a stored price could have decided anything in this search. Set
@@ -3354,6 +3433,103 @@ const BlockSearch = struct {
 		return true;
 	}
 
+	/// Record the block without matches under a uniform complete distance code
+	/// (`encoding.uniform_dist_codes`, `polishUniform`); true if that is a new
+	/// record. From a record that is such a block already, its own codes are
+	/// the start; from any other record, all literals under frequency-derived
+	/// lengths, when their payload could win under the smallest header there
+	/// is.
+	///
+	/// The ordinary search prices a matchless block with the floor's dummy
+	/// alone. Offering it these codes there changes the price of every
+	/// matchless candidate it compares and so the path it takes, and the
+	/// paths it would no longer take include ones that end smaller (measured:
+	/// 15 bits on a 1.4 KiB corpus block). So this runs like `fixedParse`,
+	/// after the search has converged, and a candidate that is not strictly
+	/// cheaper changes nothing. It runs again from each record it leads to:
+	/// that is what a second call on the output would do, and the output must
+	/// be a fixed point.
+	///
+	/// Without reparsing (`--fast`) the work is bounded by the size of the
+	/// literal/length code (`UNIFORM_FAST_MAX_SYMBOLS`): above it no
+	/// all-literal start is built and nothing is polished beside a code that
+	/// starts no cheaper.
+	fn uniformDistance(self: *BlockSearch) !bool {
+		if (!self.options.uniform_dist or self.uniform_tried == self.best) return false;
+		self.uniform_tried = self.best;
+		const sa = self.scratch.allocator();
+		const p = self.polisher(self.options.min_dist_codes);
+		const record_block = try self.block(self.best);
+		const record_bits = self.bits(self.best);
+		var thorough = self.options.reparse;
+		const seed: Huff = seed: {
+			if (record_block.body == .huff and !record_block.body.huff.is_fixed) {
+				const huff = record_block.body.huff;
+				for (huff.tokens) |token| {
+					if (token == .match) break;
+				} else {
+					thorough = thorough or countNonzero(huff.ll_lengths) <= UNIFORM_FAST_MAX_SYMBOLS;
+					break :seed huff;
+				}
+			}
+			const raw = self.program.raw();
+			var counts: [286]u32 = @splat(0);
+			for (raw) |byte| counts[byte] += 1;
+			counts[common.EOB] = 1;
+			var coded: usize = 0;
+			for (counts) |count| coded += @intFromBool(count != 0);
+			thorough = thorough or coded <= UNIFORM_FAST_MAX_SYMBOLS;
+			if (!thorough) return false;
+			var lengths: [286]u8 = undefined;
+			encoding.freqToLengths(&counts, 15, &lengths);
+			var payload: i64 = 0;
+			for (counts, lengths) |count, length| payload += @as(i64, count) * length;
+			if (payload + MIN_DYNAMIC_HEADER_BITS >= record_bits) return false;
+			break :seed (try p.encoder().complete(sa, try litTokens(sa, raw), self.input.is_last, .{})).body.huff;
+		};
+		const lengths = (try polishUniform(p, sa, seed, thorough)) orelse return false;
+		const built = try p.encoder().header(sa, lengths.ll, lengths.dist, .full);
+		var huff = seed;
+		huff.ll_lengths = lengths.ll;
+		huff.dist_lengths = lengths.dist;
+		huff.cl_lengths = built.cl_lengths;
+		huff.cl_entries = built.entries.items;
+		huff.encoding = null;
+		const candidate: Block = .{ .is_last = self.input.is_last, .body = .{ .huff = huff } };
+		// Compared before recording, as in `fixedParse`.
+		if (try blockCost(self.offset, candidate) >= record_bits) return false;
+		const id = try self.record(try blockBytes(sa, candidate));
+		std.debug.assert(id == self.best);
+		self.stats.uniform_dist_records += 1;
+		return true;
+	}
+
+	/// Record a fixed record's tokens under frequency-derived dynamic codes,
+	/// polished; true if that is a new record. The portfolio polishes only its
+	/// winner, so where the fixed code wins before any polish the dynamic
+	/// candidate is dropped unpolished, though a few equalized lengths can
+	/// shrink its header by more than the difference. Tried like `fixedParse`,
+	/// after the search has converged, and once for each fixed record.
+	fn fixedAsDynamic(self: *BlockSearch) !bool {
+		if (!self.options.fixed_as_dynamic or self.dynamic_tried == self.best) return false;
+		self.dynamic_tried = self.best;
+		const record_block = try self.block(self.best);
+		if (record_block.body != .huff or !record_block.body.huff.is_fixed) return false;
+		const sa = self.scratch.allocator();
+		const p = self.polisher(self.options.min_dist_codes);
+		const seed = (try p.encoder().complete(sa, record_block.body.huff.tokens, self.input.is_last, .{})).body.huff;
+		// Frequency-derived lengths have the smallest payload; only the header
+		// can shrink.
+		const record_bits = self.bits(self.best);
+		if (try dynBlockCost(seed) - try encoding.headerBitCost(seed) + MIN_DYNAMIC_HEADER_BITS >= record_bits) return false;
+		const candidate: Block = .{ .is_last = self.input.is_last, .body = .{ .huff = (try polishedOf(p, sa, seed)) orelse seed } };
+		if (try blockCost(self.offset, candidate) >= record_bits) return false;
+		const id = try self.record(try blockBytes(sa, candidate));
+		std.debug.assert(id == self.best);
+		self.stats.fixed_as_dynamic_records += 1;
+		return true;
+	}
+
 	fn start(self: *BlockSearch, id: usize, parent: ?*Agenda) !void {
 		const fresh = try self.a.create(Agenda);
 		fresh.* = .{ .parent = parent, .seed = id, .incumbent = id, .feedback_start = self.feedback_jobs.items.len };
@@ -3406,6 +3582,13 @@ const BlockSearch = struct {
 				// second call on the output meets the same candidate and finds
 				// it no cheaper: the output stays a fixed point.
 				if (live.parent == null and try self.fixedParse()) continue;
+				// Last, on the same terms, the two candidates that need no
+				// match graph: a block without matches under a uniform
+				// distance code, and a fixed record's tokens under dynamic
+				// codes. Each runs once for every record, so one may follow
+				// a record the other made.
+				if (live.parent == null and try self.uniformDistance()) continue;
+				if (live.parent == null and try self.fixedAsDynamic()) continue;
 				self.work_limit = self.work_limit or !live.pending.empty();
 				// Child agendas append their jobs while the parent is suspended.
 				self.releaseFeedback(live.feedback_start);
@@ -5554,6 +5737,11 @@ pub const Options = struct {
 	/// (`BlockSearch.fixedParse`). For tests that compare a search with and
 	/// without it; not exposed by the CLI or the C ABI.
 	fixed_parse: bool = true,
+	/// Whether a block search tries a block without matches under the uniform
+	/// distance codes (`BlockSearch.uniformDistance`). For the same tests.
+	uniform_dist: bool = true,
+	/// The same for `BlockSearch.fixedAsDynamic`.
+	fixed_as_dynamic: bool = true,
 	/// After the block search, search the block again from two other
 	/// encodings of its bytes, all literals and the fixed-code parse, and keep
 	/// a strictly cheaper result (`searchBlock`). Up to three times the work.
@@ -6089,14 +6277,42 @@ fn searchTestStream(a: std.mem.Allocator, random: std.Random, trial: usize) ![]u
 	return input.items;
 }
 
-const FixedParseTally = struct {
-	/// Inputs on which each reparsing mode (default, extended) took it.
-	taken: [2]usize = @splat(0),
+/// A candidate the block search tries only after it has converged.
+const LateStep = enum {
+	fixed_parse,
+	uniform_dist,
+	fixed_as_dynamic,
+
+	fn disable(step: LateStep, options: *Options) void {
+		switch (step) {
+			.fixed_parse => options.fixed_parse = false,
+			.uniform_dist => options.uniform_dist = false,
+			.fixed_as_dynamic => options.fixed_as_dynamic = false,
+		}
+	}
+
+	fn records(step: LateStep, stats: ExploreStats) usize {
+		return switch (step) {
+			.fixed_parse => stats.fixed_parse_records,
+			.uniform_dist => stats.uniform_dist_records,
+			.fixed_as_dynamic => stats.fixed_as_dynamic_records,
+		};
+	}
+};
+
+const LateStepTally = struct {
+	step: LateStep,
+	/// Inputs on which each mode (default, extended, no reparsing) took it.
+	taken: [3]usize = @splat(0),
 	untaken: usize = 0,
 
-	/// Optimize `input` with and without the fixed-code parse in each mode:
-	/// where it is not taken, the output and every counter must be the same.
-	fn compare(self: *FixedParseTally, a: std.mem.Allocator, input: []const u8) !void {
+	/// Optimize `input` with and without the step in each mode. Where it is
+	/// not taken, the output and every counter must be the same. Where it
+	/// is, the output must be a fixed point. It is also no longer than the
+	/// other on every input here; that is not a law, since the two searches
+	/// part at the step and the later steps see different records, but a
+	/// step that ends larger than its absence is worth a look.
+	fn compare(self: *LateStepTally, a: std.mem.Allocator, input: []const u8) !void {
 		const modes = [_]Options{ .{}, .{ .search_budget = 4 }, .{ .reparse = false } };
 		for (modes, 0..) |mode, m| {
 			var stats: ExploreStats = .{};
@@ -6104,17 +6320,16 @@ const FixedParseTally = struct {
 			var with = mode;
 			with.stats = &stats;
 			var without = mode;
-			without.fixed_parse = false;
+			self.step.disable(&without);
 			without.stats = &stats_off;
 			const on = try optimizeDeflateBytes(with, a, input);
 			const off = try optimizeDeflateBytes(without, a, input);
 			try std.testing.expect(inflateEql(input, on));
-			if (stats.fixed_parse_records == 0) {
+			if (self.step.records(stats) == 0) {
 				try std.testing.expectEqualSlices(u8, off, on);
 				try std.testing.expectEqualDeep(stats_off, stats);
-				if (mode.reparse) self.untaken += 1;
+				self.untaken += 1;
 			} else {
-				try std.testing.expect(mode.reparse);
 				try std.testing.expect(on.len <= off.len);
 				try std.testing.expectEqualSlices(u8, on, try optimizeDeflateBytes(mode, a, on));
 				self.taken[m] += 1;
@@ -6127,9 +6342,9 @@ test "a search that does not take the fixed-code parse is unchanged by it" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
 	const a = arena.allocator();
-	var tally: FixedParseTally = .{};
-	// Targets whose best stream is one fixed block that the search reached
-	// only through this parse, as stored blocks and one as zlib level 9.
+	var tally: LateStepTally = .{ .step = .fixed_parse };
+	// Targets on which the default search takes this parse, as stored blocks
+	// and one as zlib level 9.
 	const witnesses = [_][]const u8{ "0101c80100c800c8ffc8000101c800c8010000", "ffffff60ffffff5fffffff5effff",
 		"e0f5f5f5f5e0f5f502e0e0f5e002e002f5", "6464db641717dbdb64176417171717db171717" };
 	for (witnesses) |hex| {
@@ -6139,13 +6354,89 @@ test "a search that does not take the fixed-code parse is unchanged by it" {
 	const zlib9 = "63643cc1c87082e1c4ff130c8c8c409a91810100";
 	try tally.compare(a, try std.fmt.hexToBytes(try a.alloc(u8, zlib9.len / 2), zlib9));
 	try std.testing.expectEqual(witnesses.len + 1, tally.taken[0]);
+	// Without reparsing there is no match graph to parse.
+	try std.testing.expectEqual(@as(usize, 0), tally.taken[2]);
 
 	var prng = std.Random.DefaultPrng.init(0xf1ed);
 	const random = prng.random();
 	for (0..60) |trial| {
 		try tally.compare(a, try searchTestStream(a, random, trial));
 	}
-	try std.testing.expect(tally.untaken >= 100);
+	try std.testing.expect(tally.untaken >= 150);
+}
+
+test "a search that does not take the uniform distance codes or the dynamic form of a fixed record is unchanged by them" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var uniform: LateStepTally = .{ .step = .uniform_dist };
+	var dynamic: LateStepTally = .{ .step = .fixed_as_dynamic };
+	for (uniform_dist_cases) |case| {
+		const raw = try std.fmt.hexToBytes(try a.alloc(u8, case.hex.len / 2), case.hex);
+		try uniform.compare(a, try blockBytes(a, .{ .is_last = true, .body = .{ .stored = raw } }));
+	}
+	for (uniform.taken) |n| try std.testing.expectEqual(uniform_dist_cases.len, n);
+	for (fixed_as_dynamic_witnesses) |hex| {
+		try dynamic.compare(a, try std.fmt.hexToBytes(try a.alloc(u8, hex.len / 2), hex));
+	}
+	for (dynamic.taken) |n| try std.testing.expectEqual(fixed_as_dynamic_witnesses.len, n);
+
+	var prng = std.Random.DefaultPrng.init(0x0d15);
+	const random = prng.random();
+	for (0..40) |trial| {
+		const input = try searchTestStream(a, random, trial);
+		try uniform.compare(a, input);
+		try dynamic.compare(a, input);
+	}
+	try std.testing.expect(uniform.untaken >= 60);
+	try std.testing.expect(dynamic.untaken >= 60);
+}
+
+/// Two corpus blocks (blocks/0f3547635dbf197c…, blocks/1caea08dc0e44910…; 506
+/// and 600 bytes) that arrive and end as fixed blocks unless their tokens are
+/// tried under polished dynamic codes: 622 to 592 bits and 629 to 613.
+const fixed_as_dynamic_witnesses = [_][]const u8{
+	"6360189c8049424282115358429085478c11ae020e7899993945c1e212c20208c0cfcacccc2e021297e06246039ce258853944300c610319c2846e251fc84a260c070ab1708b3161f50ed3e00a6100",
+	"6360800226513060644007a21ccc40c0298a29c10a9260a58a041b48820d8b84301f1088604a409dcb844b028b3f7858808097b6fec029c1cf0e040254f1872037100891128854f4072748828bb03f00",
+};
+
+/// Ticket 69741f4d7d. Each size is the minimum over every stream of complete
+/// codes (`deflmin solve --class complete`).
+const uniform_dist_cases = [_]struct { hex: []const u8, bits: usize }{
+	// Four 2-bit distance codes beside four 2-bit literal/length codes:
+	// HCLEN 16 and a two-symbol CL code. With [1, 1], 125.
+	.{ .hex = "fdfefffffffdfefdfffffefdfd", .bits = 117 },
+	// The same choice puts a dynamic block below the fixed one (143).
+	.{ .hex = "af76afaf060676af06760606af767606", .bits = 139 },
+	// The literal/length lengths that pay beside [2, 2, 2, 2] are found only
+	// by polishing from it; polishing beside [1, 1] ends at 164.
+	.{ .hex = "89c2c2c289c2c2434389c243c24389c2898989c243c2c243", .bits = 155 },
+	// The fixed block (118) is the record until the polished dynamic block,
+	// the shortest stream known to need one.
+	.{ .hex = "fffffffefefffffdfdfdfeff", .bits = 115 },
+};
+
+test "a block without matches chooses its distance code with its literal/length code" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	for (uniform_dist_cases) |case| {
+		const raw = try std.fmt.hexToBytes(try a.alloc(u8, case.hex.len / 2), case.hex);
+		const input = try blockBytes(a, .{ .is_last = true, .body = .{ .stored = raw } });
+		for ([_]Options{ .{}, .{ .reparse = false } }) |mode| {
+			const out = try optimizeDeflateBytes(mode, a, input);
+			try std.testing.expect(inflateEql(input, out));
+			try std.testing.expectEqual(case.bits, try streamBits(a, out));
+			// What we build is complete under the default floor.
+			const blocks = try deflasm.parseDeflate(a, out);
+			try std.testing.expectEqual(@as(usize, 1), blocks.len);
+			var kraft: u32 = 0;
+			for (blocks[0].body.huff.dist_lengths) |l| {
+				if (l != 0) kraft += @as(u32, 1) << @intCast(15 - l);
+			}
+			try std.testing.expectEqual(@as(u32, 1 << 15), kraft);
+		}
+	}
 }
 
 /// Bits of a raw DEFLATE stream up to its end, before final byte padding.
