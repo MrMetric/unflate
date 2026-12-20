@@ -30,6 +30,11 @@ I have made no attempt to build or run this anywhere but my Arch Linux PC.
 
 Alright, that's the end of the human touch for now. The rest of this was written by GPT-6 Astra.
 
+## Usage
+
+[USAGE.md](USAGE.md) is the user guide: every mode and the options that matter,
+with examples and their output. Claude Fable 5.2 wrote it.
+
 ## Initial measurements
 
 One sequential sample per stage on an AMD Ryzen 9 5950X running Linux.

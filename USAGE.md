@@ -1,0 +1,165 @@
+# Using unflate
+
+Written by Claude Fable 5.2. Every example below was run; the outputs are real.
+
+unflate makes existing PNG, gzip and ZIP files smaller without changing what
+they decode to. It never makes a file larger, and a file it cannot improve is
+left exactly as it was. Run it last, after any other compressor or optimizer.
+
+The examples assume `unflate` is on your `PATH`; after `zig build` it is at
+`./zig-out/bin/unflate`.
+
+## Optimize files in place
+
+```sh
+unflate image.png notes.gz library.jar
+```
+
+```
+notes.gz: 40259 B -> 38697 B (saved 1562 B, gzip)
+library.jar: 63721 B -> 62074 B (saved 1647 B, zip)
+image.png: 1694443 B -> 1494328 B (saved 200115 B, png)
+3 file(s) | 3 optimized (saved 203324 B) | 0 already optimal | 0 skipped | 0 error(s)
+```
+
+Each file is rewritten in place: same inode (hard links see the new content),
+same modification time, owner and permissions. While a file is being
+rewritten, a copy of the original sits beside it as `NAME.unflate-bak`; it is
+removed when the rewrite is complete, so you only ever see one after a crash
+or power loss. That copy is then your original: keep it until you have checked
+the file. unflate will not overwrite it, and refuses the file with
+`ERROR EXIST` while it is there.
+
+Running the same command again changes nothing:
+
+```
+3 file(s) | 0 optimized (saved 0 B) | 3 already optimal | 0 skipped | 0 error(s)
+```
+
+Add `-v` to list the files that were already optimal or skipped.
+
+### Whole directories
+
+```sh
+unflate -r site/
+```
+
+```
+site/data.gz: 28363 B -> 27272 B (saved 1091 B, gzip)
+site/img/a.png: 650871 B -> 650528 B (saved 343 B, png)
+2 file(s) | 2 optimized (saved 1434 B) | 0 already optimal | 1 skipped | 0 error(s)
+```
+
+`-r` descends into directories and takes every PNG, gzip and ZIP file it
+finds. Other files are counted as skipped.
+
+## Write to another file, or use it as a filter
+
+```sh
+unflate -i in.gz -o out.gz        # refuses to overwrite out.gz; add -y to allow it
+unflate < in.gz > out.gz
+```
+
+```
+in.gz: 28363 B -> 27272 B (saved 1091 B, gzip) -> out.gz
+```
+
+With `-i`/`-o`, no output file is written when there is nothing to gain. As a
+filter, the input is passed through unchanged in that case, so the output is
+always a valid file.
+
+## What it reads
+
+Files are recognized by their content, not their name.
+
+| Format | What is optimized | What is kept |
+| --- | --- | --- |
+| PNG, APNG | image data, and compressed text and colour-profile chunks | pixels and metadata; consecutive image-data chunks are merged, and Apple's `iDOT` decoding hint, which a rewrite invalidates, is dropped |
+| gzip | each member's stream | headers (name, time, comment) and trailers, byte for byte |
+| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata; entries stored another way are copied as they are |
+| raw DEFLATE | the stream | any bytes after it |
+
+Three kinds of file are passed through unchanged because rewriting would
+break them: BGZF (blocked gzip), Zip64 archives, and APKs with a signing
+block.
+
+Raw DEFLATE has no signature, so it must be named: `unflate --format deflate
+stream.bin`. `--format` also accepts `gzip`, `png` and `zip` to insist on one
+format; `--report-format` prints what was detected.
+
+A file in another format is skipped and is not an error. A damaged file is an
+error: it is reported, left untouched, and the other files are still
+processed.
+
+```sh
+unflate broken.gz image.png
+```
+
+```
+broken.gz: ERROR  Malformed
+2 file(s) | 0 optimized (saved 0 B) | 1 already optimal | 0 skipped | 1 error(s)
+```
+
+The exit status is 0 when every file was optimized, already optimal or
+skipped, and 1 if any file had an error or the command line was wrong.
+
+## How hard to try
+
+| Option | What it adds | Size | Time |
+| --- | --- | ---: | ---: |
+| `--fast` | rebuilds the Huffman codes; looks for no new matches | 28,358 B | 0.02 s |
+| (default) | also searches for better matches | 27,272 B | 0.17 s |
+| `--slow` | moves block boundaries, tries more starting points, searches longer | 27,192 B | 4.3 s |
+| `--god` | the same, searching until nothing is left to try or memory runs short | 27,192 B | 105 s |
+
+The figures are for one 300 KB text file compressed with `gzip -6` (28,363 B)
+on a Ryzen 9 5950X. They show the shape, not a promise: the gain and the time
+both depend on the file and on what compressed it. `--god` can take hours on a
+large file and uses more memory the longer it runs (150 MB here).
+
+The pieces of `--slow` can be switched on separately: `--boundary-search`,
+`--multi-start`, and `--search-budget N` (64 in `--slow`).
+
+unflate is meant as the last step. After a strong compressor there is less
+left, but usually something:
+
+```sh
+oxipng -o 2 photo.png && unflate photo.png
+zopfli --i15 notes.txt && unflate notes.txt.gz
+```
+
+```
+photo.png: 1474625 B -> 1473893 B (saved 732 B, png)
+notes.txt.gz: 5707 B -> 5696 B (saved 11 B, gzip)
+```
+
+## Threads and memory
+
+`-j N` sets the number of threads; the default is half the cores. Threads work
+on different files, and spare ones help with the blocks of a file in progress.
+The output is the same for every `-j`:
+
+```sh
+unflate -j1 image.png    # 14.2 s
+unflate -j8 image.png    #  2.2 s, identical file
+```
+
+`--memory M` keeps the whole process near M MiB by starting less work at once.
+The default is half of the memory available at start; `--memory 0` removes
+the limit.
+
+## Other options
+
+- `--min-dist-codes N` trades a few bits for compatibility. The default, 2,
+  writes streams every decoder reads. 1 and 0 allow shorter forms that zlib
+  (1.2.2 and later) reads but the ZIP unpacker in Windows Explorer can reject.
+- `--allow-growth` writes the result even when it is not smaller in bytes
+  (a stream can shrink by a few bits without the file losing a byte).
+- `--discard-unsafe-chunks` lets a PNG rewrite drop unknown ancillary chunks
+  that are marked unsafe to copy. Without it the image data of such a file is
+  not rewritten.
+- `--` ends the options, for files whose names start with a dash. Options
+  that take a value also accept `--name=value`, `-jN`, `-iIN` and `-oOUT`.
+- `--version` prints the build's commit; `--help` lists every option,
+  including the ones for research and diagnostics that are not described
+  here.
