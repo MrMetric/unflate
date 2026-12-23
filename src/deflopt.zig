@@ -4310,6 +4310,105 @@ const HuffmanRun = struct {
 	}
 };
 
+/// Consecutive stored outputs of one pass, as they sit in the output buffer.
+/// A stored block ends on a byte boundary, so every block of a run after the
+/// first costs exactly five bytes: its header byte, LEN and NLEN. A run of
+/// more blocks than its bytes need is rewritten in place as 65,535-byte chunks
+/// and a remainder, forty bits less per block removed. A run already at that
+/// count keeps its boundaries, wherever they are. Nothing is buffered: an
+/// incompressible stream is one run as long as the stream.
+const StoredRun = struct {
+	/// Bit index in the output buffer of the first block's BFINAL.
+	header_bit: usize = 0,
+	/// Byte index in the output buffer of the first block's data, and one
+	/// past the last block's.
+	data: usize = 0,
+	end: usize = 0,
+	blocks: usize = 0,
+	bytes: usize = 0,
+
+	const LIMIT = 65535;
+
+	/// Record the nonempty stored block just assembled at `header_bit`.
+	fn add(self: *StoredRun, w: *const common.BitWriter, header_bit: usize, size: usize) void {
+		const end = w.out.items.len;
+		std.debug.assert(w.cnt == 0 and size != 0 and size <= LIMIT);
+		if (self.blocks == 0) {
+			self.header_bit = header_bit;
+			self.data = end - size;
+		} else std.debug.assert(header_bit == self.end * 8 and end == self.end + 5 + size);
+		self.end = end;
+		self.blocks += 1;
+		self.bytes += size;
+	}
+
+	fn putLen(field: *[4]u8, size: usize) void {
+		const n: u16 = @intCast(size);
+		std.mem.writeInt(u16, field[0..2], n, .little);
+		std.mem.writeInt(u16, field[2..4], ~n, .little);
+	}
+
+	/// End the run before anything else is written. Returns the bit index of
+	/// the last header when the run was rewritten, null when it stands.
+	fn close(self: *StoredRun, w: *common.BitWriter) ?usize {
+		defer self.* = .{};
+		const need = (self.bytes + LIMIT - 1) / LIMIT;
+		std.debug.assert(self.blocks >= need);
+		if (self.blocks < 2 or self.blocks == need) return null;
+		const out = w.out.items;
+		std.debug.assert(w.cnt == 0 and out.len == self.end);
+		std.debug.assert(out[self.header_bit / 8] >> @intCast(self.header_bit & 7) & 1 == 0);
+		// `read` walks the old blocks and `write` the new chunks. The first
+		// `k * LIMIT` bytes fill at least `k` old blocks, so when chunk `k`
+		// opens the walk has passed at least `k + 1` old headers and `write`
+		// has `k`: a new header never lands on bytes still to be moved.
+		var read = self.data - 4;
+		var write = self.data;
+		var room: usize = 0;
+		var remaining = self.bytes;
+		var last_header = self.header_bit;
+		var final = false;
+		for (0..self.blocks) |k| {
+			if (k != 0) {
+				// Type bits are zero; the padding bits above them need not be.
+				std.debug.assert(out[read] & 6 == 0);
+				final = out[read] & 1 != 0;
+				std.debug.assert(!final or k == self.blocks - 1);
+				read += 1;
+			}
+			const size = std.mem.readInt(u16, out[read..][0..2], .little);
+			std.debug.assert(std.mem.readInt(u16, out[read + 2 ..][0..2], .little) == ~size);
+			read += 4;
+			var from = read;
+			read += size;
+			while (from < read) {
+				if (room == 0) {
+					room = @min(LIMIT, remaining);
+					if (write != self.data) {
+						std.debug.assert(write + 5 <= from);
+						last_header = write * 8;
+						out[write] = 0;
+						write += 5;
+					}
+					putLen(out[write - 4 ..][0..4], room);
+				}
+				const take = @min(room, read - from);
+				std.mem.copyForwards(u8, out[write..][0..take], out[from..][0..take]);
+				write += take;
+				from += take;
+				room -= take;
+				remaining -= take;
+			}
+		}
+		std.debug.assert(read == self.end and remaining == 0 and room == 0);
+		std.debug.assert(write == self.data + self.bytes + 5 * (need - 1));
+		if (final) out[last_header / 8] |= @as(u8, 1) << @intCast(last_header & 7);
+		w.nbits -= (self.end - write) * 8;
+		w.out.shrinkRetainingCapacity(write);
+		return last_header;
+	}
+};
+
 /// Lower a cheaper large raw region into legal stored chunks. Search remains
 /// over physical blocks: the caller revisits these new boundaries before
 /// returning, so a second invocation cannot discover their first optimization.
@@ -4892,7 +4991,8 @@ fn countAhead(comptime field: []const u8) void {
 /// Streaming loop with one reader and one writer.
 /// Each block is parsed and optimized in per-block scratch, folded into the
 /// 32 KB window, and either emitted or added to the pending Huffman run. Memory
-/// holds the output buffer, pending run tokens and one block's working set.
+/// holds the output buffer, pending run tokens and one block's working set;
+/// a run of stored outputs is rejoined inside the output buffer (`StoredRun`).
 /// parseBlock has no cross-block token dependence: matches stay symbolic;
 /// only the optimizer needs decoded context, via the window.
 /// Empty blocks are omitted; trailing empties transfer BFINAL to the last
@@ -4904,8 +5004,9 @@ fn fusedPasses(options: Options, a: std.mem.Allocator, out: *std.ArrayList(u8), 
 	var joined = try optimizeDeflatePass(options, a, out, in, consumed_bytes, true, fresh);
 	var previous: std.ArrayList(u8) = .empty;
 	defer previous.deinit(std.heap.page_allocator);
-	// Joining can change later offsets; raw lowering creates new boundaries.
-	// Revisit affected blocks at the emitted offsets. Joins remove more than
+	// Joining can change later offsets; raw lowering and a rewritten stored run
+	// create new boundaries. Revisit affected blocks at the emitted offsets
+	// (stored blocks are searched on every pass). Joins remove more than
 	// seven bits (alignment cannot absorb the gain); splits strictly improve
 	// their region and preserve raw bytes. Equal-cost block choices retain the
 	// input. Unchanged Huffman blocks at unchanged offsets need only decoding.
@@ -4949,6 +5050,11 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 	var last_header: ?usize = null;
 	var run: HuffmanRun = .{};
 	defer run.deinit();
+	// Open while `run` is empty: a Huffman result closes it before it is
+	// appended or written. An open run ends on a byte boundary, and closing
+	// removes whole bytes, so the offsets handed to searches do not depend on it.
+	var stored_run: StoredRun = .{};
+	var rechunked = false;
 	const helped = first_pass and Ahead.usable(options);
 	var ahead: ?*Ahead = null;
 	defer if (ahead) |searches| searches.destroy();
@@ -4963,6 +5069,10 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		const b = try deflasm.parseBlock(&r, scratch.allocator());
 		if (isEmptyBlock(b)) {
 			if (!b.is_last) continue;
+			if (stored_run.close(&w)) |bit| {
+				last_header = bit;
+				rechunked = true;
+			}
 			if (run.blocks != 0) {
 				run.is_last = true;
 				run.padding = null;
@@ -4995,12 +5105,16 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 			const actual: u3 = @intCast(w.totalBits() & 7);
 			if (actual != offset) res = try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], actual);
 		}
+		if (res.block.body == .huff) {
+			if (stored_run.close(&w)) |_| rechunked = true;
+		}
 		if (res.block.body == .huff and (!b.is_last or run.blocks != 0)) {
 			try run.append(res.block, window[0..wlen]);
 		} else {
 			const emitted = try emitBlock(&w, res.block, window[0..wlen]);
 			last_header = emitted.last_header;
 			run.joined = run.joined or emitted.split;
+			if (res.block.body == .stored) stored_run.add(&w, emitted.last_header, res.block.body.stored.len);
 		}
 		// Before the next iteration's reset frees res.raw.
 		foldWindow(&window, &wlen, res.raw);
@@ -5011,9 +5125,10 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 			break;
 		}
 	}
+	if (stored_run.close(&w)) |_| rechunked = true;
 	consumed_bytes.* = (r.pos() + 7) / 8;
 	try w.alignByte();
-	return run.joined;
+	return run.joined or rechunked;
 }
 
 test "stored region costs match assembly at every offset and chunk limit" {
@@ -6084,6 +6199,115 @@ test "unchanged stored blocks preserve padding at their original offset" {
 	for (input[7..], 0..) |*b, i| b.* = @intCast(i);
 	const output = try optimizeDeflateBytes(.{ .reparse = false }, a, &input);
 	try std.testing.expectEqualSlices(u8, &input, output);
+}
+
+/// `raw` cut into stored blocks of `sizes` (the last entry repeats), after
+/// `lead` fixed nine-bit literals, which set the first header's bit offset.
+/// `tail` 0 ends the stream on the run, 1 on an empty stored block after it,
+/// 2 on a fixed block of one repeat.
+fn storedRunStream(a: std.mem.Allocator, raw: []const u8, sizes: []const usize, lead: usize, tail: u2) ![]const u8 {
+	var blocks: std.ArrayList(Block) = .empty;
+	if (lead != 0) {
+		const tokens = try a.alloc(Token, lead);
+		for (tokens, 0..) |*t, i| t.* = .{ .lit = @intCast(144 + i) };
+		try blocks.append(a, fixedHuffBlock(tokens, false));
+	}
+	var pos: usize = 0;
+	var i: usize = 0;
+	while (pos < raw.len) : (i += 1) {
+		const end = @min(raw.len, pos + sizes[@min(i, sizes.len - 1)]);
+		try blocks.append(a, .{ .is_last = tail == 0 and end == raw.len, .body = .{ .stored = raw[pos..end] } });
+		pos = end;
+	}
+	switch (tail) {
+		0 => {},
+		1 => try blocks.append(a, .{ .is_last = true, .body = .{ .stored = &.{} } }),
+		2 => {
+			const tokens = try a.alloc(Token, 1);
+			tokens[0] = .{ .match = .{ .length = 258, .distance = 1 } };
+			try blocks.append(a, fixedHuffBlock(tokens, true));
+		},
+		3 => unreachable,
+	}
+	var out: std.ArrayList(u8) = .empty;
+	try deflasm.assembleDeflate(a, &out, blocks.items);
+	return out.items;
+}
+
+test "a stored run is rewritten with the fewest blocks its bytes need" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0x570ed);
+	const noise = try a.alloc(u8, 200_000);
+	prng.random().bytes(noise);
+	const full = [_]usize{StoredRun.LIMIT};
+	const Case = struct { size: usize, sizes: []const usize, removed: usize };
+	const cases = [_]Case{
+		.{ .size = 200_000, .sizes = &.{30_000}, .removed = 3 }, // 7 blocks, 4 needed
+		.{ .size = 137_070, .sizes = &.{ 65_535, 3_000, 65_535, 3_000 }, .removed = 1 },
+		.{ .size = 65_535, .sizes = &.{ 2_000, 60_000, 3_535 }, .removed = 2 }, // one block exactly full
+		.{ .size = 67_535, .sizes = &.{ 2_000, 65_535 }, .removed = 0 },
+		.{ .size = 80_000, .sizes = &.{40_000}, .removed = 0 }, // already two: boundaries stay
+		.{ .size = 200_000, .sizes = &.{ 65_535, 30_000 }, .removed = 2 }, // the first block stands
+	};
+	for (cases) |case| for (0..8) |lead| for (0..3) |tail| for ([_]bool{ true, false }) |discover| {
+		// Every bit offset of the first header where the run becomes one block,
+		// whose final flag then lies there; two offsets elsewhere.
+		if (case.size != StoredRun.LIMIT and lead != 0 and lead != 5) continue;
+		const options: Options = .{ .reparse = discover };
+		const raw = noise[0..case.size];
+		const input = try storedRunStream(a, raw, case.sizes, lead, @intCast(tail));
+		const output = try optimizeDeflateBytes(options, a, input);
+		errdefer std.debug.print("case size {} first {} lead {} tail {} reparse {}\n", .{ case.size, case.sizes[0], lead, tail, discover });
+		try std.testing.expect(inflateEql(input, output));
+		// The same bytes given at the fewest blocks: nothing to rewrite there,
+		// so the two inputs must end as the same stream.
+		const joined = try optimizeDeflateBytes(options, a, try storedRunStream(a, raw, &full, lead, @intCast(tail)));
+		if (case.removed != 0) try std.testing.expectEqualSlices(u8, joined, output);
+		try std.testing.expectEqual(joined.len, output.len);
+		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
+		// An empty final block gives its flag to the run's last block (three bytes
+		// here); the fixed tail may be re-encoded, so only the run alone is exact.
+		if (tail == 0 and lead == 0) try std.testing.expectEqual(input.len - 5 * case.removed, output.len);
+		if (case.removed == 0 and tail == 0 and lead == 0) try std.testing.expectEqualSlices(u8, input, output);
+	};
+}
+
+test "a rewritten stored run is searched in the same call" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0xb10c5);
+	const random = prng.random();
+	// Each 1,024-byte piece holds 64 byte values eight times, 64 four times
+	// and 128 twice, shuffled: 7.75 bits a byte under its own best code, 32
+	// bytes less than stored, which the code's header outweighs. Sixty
+	// pieces share the code and pay for one header.
+	var values: [256]u8 = undefined;
+	for (&values, 0..) |*v, i| v.* = @intCast(i);
+	random.shuffle(u8, &values);
+	const pieces = 60;
+	const raw = try a.alloc(u8, pieces * 1024);
+	for (0..pieces) |p| {
+		const piece = raw[p * 1024 ..][0..1024];
+		var n: usize = 0;
+		for (values, 0..) |v, i| {
+			const count: usize = if (i < 64) 8 else if (i < 128) 4 else 2;
+			@memset(piece[n..][0..count], v);
+			n += count;
+		}
+		random.shuffle(u8, piece);
+	}
+	for ([_]bool{ true, false }) |discover| {
+		const options: Options = .{ .reparse = discover };
+		const one = try storedRunStream(a, raw[0..1024], &.{1024}, 0, 0);
+		try std.testing.expectEqualSlices(u8, one, try optimizeDeflateBytes(options, a, one));
+		const output = try optimizeDeflateBytes(options, a, try storedRunStream(a, raw, &.{1024}, 0, 0));
+		try std.testing.expect(output.len < raw.len - 1024);
+		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
+		try std.testing.expectEqualSlices(u8, try optimizeDeflateBytes(options, a, try storedRunStream(a, raw, &.{StoredRun.LIMIT}, 0, 0)), output);
+	}
 }
 
 test "a cached transition preserves another walk's remaining rounds" {
