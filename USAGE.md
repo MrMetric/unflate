@@ -41,6 +41,24 @@ Running the same command again changes nothing:
 
 Add `-v` to list the files that were already optimal or skipped.
 
+### PNGs written by builds before 2026-12-24
+
+Those builds could write a PNG that programs reading PNG through libpng
+(ImageMagick among them) refuse with `invalid distance too far back`, while
+other programs show it normally. It happened to images whose first encoder
+declared a small compression window (optipng does for some images, and
+libpng-based encoders do for small icons) and that were optimized without
+`--fast`.
+The image data in such a file is intact; two header bytes are wrong. Running
+the current unflate over the same files corrects them, at the same size:
+
+```
+image.png: repaired a zlib header that declared too small a window (100411 B unchanged, png)
+1 file(s) | 0 optimized (saved 0 B) | 1 repaired | 0 already optimal | 0 skipped | 0 error(s)
+```
+
+A file that was not affected is reported as already optimal and not touched.
+
 ### Whole directories
 
 ```sh

@@ -315,7 +315,23 @@ fn truncate(fd: i32) !void {
 
 // ── per-file processing ─────────────────────────────────────────────────────
 
-const Status = enum { opt, nogain, skip, err };
+const Status = enum { opt, repaired, nogain, skip, err };
+
+/// What a result is worth against its input.
+const Worth = enum { gain, repair, nothing };
+
+/// A result is written for a byte gain, or when asked to write regardless.
+/// One equal-sized result is written too: the input has a zlib stream with
+/// matches beyond its declared window, which libpng refuses to decode, and
+/// the result does not. Builds of this program before the window was raised
+/// to hold the output's farthest match wrote such files, so leaving one as
+/// "already optimal" would leave it broken; correcting it costs no bytes.
+fn worth(kind: Kind, data: []const u8, out: []const u8) Worth {
+	if (options.allow_growth or out.len < data.len) return .gain;
+	if (out.len == data.len and out.ptr != data.ptr and
+		containers.understatesWindow(kind, data) and !containers.understatesWindow(kind, out)) return .repair;
+	return .nothing;
+}
 
 const Result = struct {
 	status: Status,
@@ -333,11 +349,12 @@ fn processOne(alloc: std.mem.Allocator, path: []const u8) Result {
 		return .{ .status = .skip, .insize = data.len, .outsize = data.len, .msg = "not PNG/gzip/zip" };
 	const out = optimizeBytes(alloc, kind, data, path) catch |e|
 		return .{ .status = .err, .msg = errorText(e) };
-	if (!options.allow_growth and out.len >= data.len)
+	const value = worth(kind, data, out);
+	if (value == .nothing)
 		return .{ .status = .nogain, .insize = data.len, .outsize = data.len, .msg = @tagName(kind) };
 	writeInplace(alloc, path, out, data, input.stx) catch |e|
 		return .{ .status = .err, .msg = errorText(e) };
-	return .{ .status = .opt, .insize = data.len, .outsize = out.len, .msg = @tagName(kind) };
+	return .{ .status = if (value == .repair) .repaired else .opt, .insize = data.len, .outsize = out.len, .msg = @tagName(kind) };
 }
 
 // ── target collection ───────────────────────────
@@ -357,6 +374,8 @@ const DT_REG = 8;
 const DT_LNK = 10;
 
 const ERROR_LINE = "{s}: ERROR  {s}\n";
+/// Path, size, format; the caller ends the line (`worth` has the rule).
+const REPAIRED_LINE = "{s}: repaired a zlib header that declared too small a window ({d} B unchanged, {s})";
 
 /// Report a path the walk could not examine, and count it.
 fn unreadable(count: *usize, path: []const u8, e: anyerror) void {
@@ -483,6 +502,7 @@ const BatchCtx = struct {
 	verbose: bool,
 	next: std.atomic.Value(usize) = .init(0),
 	n_opt: std.atomic.Value(usize) = .init(0),
+	n_repaired: std.atomic.Value(usize) = .init(0),
 	n_nogain: std.atomic.Value(usize) = .init(0),
 	n_skip: std.atomic.Value(usize) = .init(0),
 	n_err: std.atomic.Value(usize) = .init(0),
@@ -495,6 +515,10 @@ fn report(ctx: *BatchCtx, path: []const u8, r: Result) void {
 			_ = ctx.n_opt.fetchAdd(1, .monotonic);
 			_ = ctx.saved.fetchAdd(@as(i64, @intCast(r.insize)) - @as(i64, @intCast(r.outsize)), .monotonic);
 			fdPrint(1, "{s}: {d} B -> {d} B (saved {d} B, {s})\n", .{ path, r.insize, r.outsize, @as(i64, @intCast(r.insize)) - @as(i64, @intCast(r.outsize)), r.msg });
+		},
+		.repaired => {
+			_ = ctx.n_repaired.fetchAdd(1, .monotonic);
+			fdPrint(1, REPAIRED_LINE ++ "\n", .{ path, r.insize, r.msg });
 		},
 		.err => {
 			_ = ctx.n_err.fetchAdd(1, .monotonic);
@@ -550,8 +574,13 @@ fn runBatch(alloc: std.mem.Allocator, targets: []const []const u8, jobs: usize, 
 		for (threads[0..spawned]) |t| t.join();
 	}
 	const skipped = ctx.n_skip.load(.monotonic) + sniffed_out;
-	fdPrint(1, "{d} file(s) | {d} optimized (saved {d} B) | {d} already optimal | {d} skipped | {d} error(s)\n", .{
-		targets.len,               ctx.n_opt.load(.monotonic), ctx.saved.load(.monotonic),
+	// Repairs are rare, and the line is the same without them.
+	var repaired_buf: [40]u8 = undefined;
+	const n_repaired = ctx.n_repaired.load(.monotonic);
+	const repaired = if (n_repaired == 0) "" else
+		std.fmt.bufPrint(&repaired_buf, " | {d} repaired", .{n_repaired}) catch unreachable;
+	fdPrint(1, "{d} file(s) | {d} optimized (saved {d} B){s} | {d} already optimal | {d} skipped | {d} error(s)\n", .{
+		targets.len,               ctx.n_opt.load(.monotonic), ctx.saved.load(.monotonic), repaired,
 		ctx.n_nogain.load(.monotonic), skipped,               ctx.n_err.load(.monotonic),
 	});
 	return if (ctx.n_err.load(.monotonic) > 0) 1 else 0;
@@ -584,7 +613,8 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 	const kind = selectFormat(data) orelse usageExit("error: {s}: not PNG/gzip/zip", .{in_path});
 	const out = optimizeBytes(alloc, kind, data, in_path) catch |e|
 		usageExit("error: {s}: {s}", .{ in_path, errorText(e) });
-	if (!options.allow_growth and out.len >= data.len and !stream) {
+	const value = worth(kind, data, out);
+	if (value == .nothing and !stream) {
 		fdPrint(1, "{s}: already optimal ({d} B, {s}) — no output written\n", .{ in_path, data.len, @tagName(kind) });
 		return 0;
 	}
@@ -615,7 +645,9 @@ fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, 
 			_ = linux.futimens(fd, &times);
 		}
 	}
-	fdPrint(1, "{s}: {d} B -> {d} B (saved {d} B, {s}) -> {s}\n", .{ in_path, data.len, out.len, @as(i64, @intCast(data.len)) - @as(i64, @intCast(out.len)), @tagName(kind), out_path });
+	if (value == .repair) {
+		fdPrint(1, REPAIRED_LINE ++ " -> {s}\n", .{ in_path, data.len, @tagName(kind), out_path });
+	} else fdPrint(1, "{s}: {d} B -> {d} B (saved {d} B, {s}) -> {s}\n", .{ in_path, data.len, out.len, @as(i64, @intCast(data.len)) - @as(i64, @intCast(out.len)), @tagName(kind), out_path });
 	return 0;
 }
 

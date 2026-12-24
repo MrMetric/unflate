@@ -383,62 +383,60 @@ test "PNG: truncated zlib streams are refused or kept" {
 
 
 const measure = @import("deflmeasure.zig");
-/// Count auxiliary DEFLATE bits (zTXt, iCCP, compressed iTXt). Invalid or
-/// unsupported payloads contribute zero bits. Frame reassembly is handled in count.
-fn countAuxChunk(typ: []const u8, cdata: []const u8) measure.Statistics {
+
+/// A compressed auxiliary payload (zTXt, iCCP, compressed iTXt) as measurement
+/// sees it: absent, announced but not locatable, or the bytes of its stream.
+const AuxPayload = union(enum) { none, unreadable, stream: []const u8 };
+
+fn auxPayload(typ: []const u8, cdata: []const u8) AuxPayload {
 	const international = std.mem.eql(u8, typ, "iTXt");
-	if (!international and !std.mem.eql(u8, typ, "zTXt") and !std.mem.eql(u8, typ, "iCCP")) return .{};
+	if (!international and !std.mem.eql(u8, typ, "zTXt") and !std.mem.eql(u8, typ, "iCCP")) return .none;
 	if (international) {
 		// Flag zero denotes ordinary text, not an opaque compressed stream.
 		if (std.mem.indexOfScalar(u8, cdata, 0)) |nul| {
-			if (nul + 1 < cdata.len and cdata[nul + 1] == 0) return .{};
+			if (nul + 1 < cdata.len and cdata[nul + 1] == 0) return .none;
 		}
 	}
-	const data = if (pngCompressedOffset(typ, cdata)) |offset| cdata[offset..] else null;
-	return countOptionalStream(data);
+	const offset = pngCompressedOffset(typ, cdata) orelse return .unreadable;
+	return .{ .stream = cdata[offset..] };
 }
 
-/// Optional streams contribute only successful measurements; failures are opaque.
-fn countOptionalStream(data: ?[]const u8) measure.Statistics {
-	const failed: measure.Statistics = .{ .opaque_streams = 1 };
-	return zlib.count(data orelse return failed) catch failed;
-}
-
-pub fn count(data: []const u8) !measure.Statistics {
+/// Hand every zlib stream of the file to `visitor.stream(bytes, image)`:
+/// auxiliary payloads and frames in file order, the image data last. `bytes`
+/// is null for a payload that is announced but cannot be located; `image` is
+/// true for the joined IDAT data only. Chunk CRCs and ordering are not
+/// checked: all IDAT is concatenated wherever it lies.
+fn walkStreams(data: []const u8, visitor: anytype) !void {
 	if (data.len < 8 or !std.mem.eql(u8, data[0..8], &PNG_SIG)) return error.Malformed;
 
-	// Measurement concatenates all IDAT, including malformed chunk ordering.
 	const alloc = std.heap.page_allocator;
 	var idat: std.ArrayList(u8) = .empty;
 	defer idat.deinit(alloc);
 
 	// APNG frame data spans multiple consecutive fdAT chunks: only the first per
 	// frame carries the zlib header and the final deflate block lands in the last
-	// fragment. Accumulate each run of consecutive fdAT payloads (4-byte sequence
-	// number stripped) and count it as one zlib stream; a non-fdAT chunk (e.g.
-	// fcTL) delimits the next frame. Counting a single fragment standalone
-	// undercounts the frame.
+	// fragment. Each run of consecutive fdAT payloads (4-byte sequence number
+	// stripped) is one zlib stream; a non-fdAT chunk (e.g. fcTL) delimits the
+	// next frame. A single fragment standalone is not a stream.
 	var frame: std.ArrayList(u8) = .empty;
 	defer frame.deinit(alloc);
 	var frame_present = false;
 	var frame_malformed = false;
 
-	var total: measure.Statistics = .{};
 	var pos: usize = 8;
 	while (pos + 8 <= data.len) {
 		const length: usize = @intCast(rdint_be(u32, data, pos));
 		if (pos + 12 + length > data.len) return error.Malformed;
 		const typ = data[pos + 4 .. pos + 8];
 		const cdata = data[pos + 8 .. pos + 8 + length];
-		const is_idat = std.mem.eql(u8, typ, "IDAT");
 		const is_fdat = std.mem.eql(u8, typ, "fdAT");
 		if (frame_present and !is_fdat) {
-			total.add(countOptionalStream(if (frame_malformed) null else frame.items));
+			try visitor.stream(if (frame_malformed) null else frame.items, false);
 			frame.clearRetainingCapacity();
 			frame_present = false;
 			frame_malformed = false;
 		}
-		if (is_idat) {
+		if (std.mem.eql(u8, typ, "IDAT")) {
 			try idat.appendSlice(alloc, cdata);
 		} else if (is_fdat) {
 			frame_present = true;
@@ -447,18 +445,51 @@ pub fn count(data: []const u8) !measure.Statistics {
 			} else {
 				frame_malformed = true;
 			}
-		} else {
-			total.add(countAuxChunk(typ, cdata));
+		} else switch (auxPayload(typ, cdata)) {
+			.none => {},
+			.unreadable => try visitor.stream(null, false),
+			.stream => |bytes| try visitor.stream(bytes, false),
 		}
 		pos += 12 + length;
 	}
 	if (frame_present) { // trailing frame (file ends on fdAT)
-		total.add(countOptionalStream(if (frame_malformed) null else frame.items));
+		try visitor.stream(if (frame_malformed) null else frame.items, false);
 	}
 
 	if (pos != data.len) return error.Malformed;
-	total.add(try zlib.count(idat.items));
-	return total;
+	try visitor.stream(idat.items, true);
+}
+
+/// Sum over the file's streams. An auxiliary stream or frame that cannot be
+/// measured counts as opaque and contributes no bits; unmeasurable image data
+/// fails the file.
+pub fn count(data: []const u8) !measure.Statistics {
+	var counter: struct {
+		total: measure.Statistics = .{},
+
+		fn stream(self: *@This(), bytes: ?[]const u8, image: bool) !void {
+			if (image) return self.total.add(try zlib.count(bytes.?));
+			const failed: measure.Statistics = .{ .opaque_streams = 1 };
+			self.total.add(zlib.count(bytes orelse return self.total.add(failed)) catch failed);
+		}
+	} = .{};
+	try walkStreams(data, &counter);
+	return counter.total;
+}
+
+/// Whether some zlib stream of the file has a match farther back than its
+/// own header declares (`zlib.understatesWindow`). libpng refuses such a
+/// file. False for anything `walkStreams` cannot walk.
+pub fn understatesWindow(data: []const u8) bool {
+	var finder: struct {
+		found: bool = false,
+
+		fn stream(self: *@This(), bytes: ?[]const u8, _: bool) !void {
+			if (bytes) |b| self.found = self.found or zlib.understatesWindow(b);
+		}
+	} = .{};
+	walkStreams(data, &finder) catch return false;
+	return finder.found;
 }
 
 fn checkedChunks(a: std.mem.Allocator, bytes: []const u8) ![]Chunk {

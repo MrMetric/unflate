@@ -35,6 +35,45 @@ fn coverWindow(header: *[2]u8, farthest: u32) void {
 	std.debug.assert(supportedHeader(header) and farthest <= window(header));
 }
 
+/// Whether the stream has a match farther back than its header declares, so
+/// that a decoder keeping only the declared history cannot decode it. False
+/// for anything that is not a parseable stream behind a supported header.
+/// `optimize` never returns such a stream, whatever it was given.
+pub fn understatesWindow(data: []const u8) bool {
+	if (data.len < 6 or !supportedHeader(data[0..2])) return false;
+	if (data[0] >> 4 == MAX_CINFO) return false; // No distance exceeds it.
+	const farthest = measure.farthestDistance(data[2 .. data.len - 4]) catch return false;
+	return farthest > window(data[0..2]);
+}
+
+test "a window too small for the stream's matches is recognized" {
+	// Fixed block: literal 'a', then length 3 at distance 300, end of block.
+	// The copy reaches before the start of the output, which measurement
+	// does not judge: only the distance against the declared window counts.
+	var deflated: std.ArrayList(u8) = .empty;
+	defer deflated.deinit(std.testing.allocator);
+	var bits: @import("deflcommon.zig").BitWriter = .{ .out = &deflated, .alloc = std.testing.allocator };
+	try bits.writeBits(0b011, 3); // final, fixed
+	try bits.writeCode(0x30 + 'a', 8);
+	try bits.writeCode(1, 7); // length symbol 257: length 3
+	try bits.writeCode(16, 5); // distance symbol 16: 257..384, 7 extra bits
+	try bits.writeBits(300 - 257, 7);
+	try bits.writeCode(0, 7); // end of block
+	try bits.alignByte();
+	for (0..8) |declared| {
+		var stream: std.ArrayList(u8) = .empty;
+		defer stream.deinit(std.testing.allocator);
+		var header: [2]u8 = .{ @intCast(declared << 4 | CM_DEFLATE), 0 };
+		header[1] = @intCast((31 - @as(u16, header[0]) * 256 % 31) % 31);
+		try stream.appendSlice(std.testing.allocator, &header);
+		try stream.appendSlice(std.testing.allocator, deflated.items);
+		try stream.appendSlice(std.testing.allocator, &.{ 0, 0, 0, 0 });
+		try std.testing.expectEqual(@as(u32, 256) << @intCast(declared) < 300, understatesWindow(stream.items));
+		// Cut inside the match: not a stream, so nothing is claimed of it.
+		try std.testing.expect(!understatesWindow(stream.items[0..7]));
+	}
+}
+
 /// The trailer is preserved, and the header unless its window is too small
 /// for the result (`coverWindow`). Dictionary-dependent streams and extra
 /// bytes between the final DEFLATE block and Adler-32 are refused.

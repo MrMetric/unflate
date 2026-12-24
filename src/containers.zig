@@ -42,6 +42,15 @@ pub fn optimize(a: std.mem.Allocator, format: Format, in: []const u8, options: O
 	};
 }
 
+/// Whether a zlib stream of the file declares a smaller window than its
+/// matches need. Only PNG holds zlib streams. `optimize` returns no such
+/// stream for one it rewrites, so its result for such a file is a repair even
+/// at equal size: a decoder that keeps only the declared history (libpng)
+/// refuses the input and reads the result.
+pub fn understatesWindow(format: Format, in: []const u8) bool {
+	return format == .png and png.understatesWindow(in);
+}
+
 test {
 	std.testing.refAllDecls(@This());
 	std.testing.refAllDecls(@import("deflmeasure.zig"));
