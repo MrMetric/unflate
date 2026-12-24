@@ -78,6 +78,46 @@ pub fn decode(a: std.mem.Allocator, blocks: []const Block) !Decoded {
 	return .{ .raw = raw, .starts = starts };
 }
 
+/// The longest decoded stream this search takes: positions are 32-bit, and a
+/// window looks ahead of its end.
+pub const MAX_DECODED = std.math.maxInt(u32) - 2 * common.MAX_MATCH_LENGTH;
+
+/// A stream's blocks, or null when the search cannot take it: it decodes to
+/// more than `limit` bytes, or is so long that one block's bits might not fit
+/// the 32-bit costs. Either is legal DEFLATE, not an error. Parsing stops at
+/// the block that passes the limit.
+pub fn parseWithin(a: std.mem.Allocator, stream: []const u8, limit: usize) deflasm.ParseError!?[]Block {
+	if (stream.len > std.math.maxInt(u32) / 8) return null;
+	var r = common.BitReader{ .data = stream };
+	var blocks: std.ArrayList(Block) = .empty;
+	var decoded: usize = 0;
+	while (true) {
+		const block = try deflasm.parseBlock(&r, a);
+		const length = try block.decodedLength();
+		if (length > limit - decoded) return null;
+		decoded += length;
+		try blocks.append(a, block);
+		if (block.is_last) return blocks.items;
+	}
+}
+
+test "a stream past the decoded limit is declined, not malformed" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const blocks = [_]Block{
+		.{ .is_last = false, .body = .{ .stored = "abc" } },
+		.{ .is_last = false, .body = .{ .stored = "" } },
+		.{ .is_last = true, .body = .{ .stored = "defgh" } },
+	};
+	var out: std.ArrayList(u8) = .empty;
+	try deflasm.assembleDeflate(a, &out, &blocks);
+	const whole = (try parseWithin(a, out.items, 8)).?;
+	try std.testing.expectEqualDeep(try deflasm.parseDeflate(a, out.items), whole);
+	for (0..8) |limit| try std.testing.expect(try parseWithin(a, out.items, limit) == null);
+	try std.testing.expectError(error.Malformed, parseWithin(a, out.items[0 .. out.items.len - 1], 8));
+}
+
 /// Block start offsets of a token stream whose decoded bytes are already known.
 pub fn startsOf(a: std.mem.Allocator, blocks: []const Block) ![]u32 {
 	const starts = try a.alloc(u32, blocks.len + 1);
@@ -86,7 +126,7 @@ pub fn startsOf(a: std.mem.Allocator, blocks: []const Block) ![]u32 {
 	for (blocks, 0..) |b, i| {
 		starts[i] = @intCast(pos);
 		pos = std.math.add(usize, pos, try b.decodedLength()) catch return error.Malformed;
-		if (pos > std.math.maxInt(u32) - 2 * common.MAX_MATCH_LENGTH) return error.Malformed;
+		if (pos > MAX_DECODED) return error.Malformed;
 	}
 	starts[blocks.len] = @intCast(pos);
 	return starts;

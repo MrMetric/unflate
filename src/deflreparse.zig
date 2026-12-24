@@ -379,9 +379,9 @@ noinline fn build(a: A, program: ir.Program, owned: bool) align(64) !Edges {
 	return .{ .program = program, .offsets = offsets, .items = edges, .cut_positions = cut, .classes = classes };
 }
 
-/// The previous production matcher, retained as the differential oracle: a
-/// table lookup for every source's distance symbol, word-wise extension, and
-/// the class record's length carried to the next position as a lower bound.
+/// A plainer matcher, the differential oracle for `build`: a table lookup for
+/// every source's distance symbol, word-wise extension, and the class record's
+/// length carried to the next position as a lower bound.
 fn candidatesReference(a: A, raw: []const u8, prior: []const u8) !Edges {
 	ensure(prior.len <= common.WINDOW_SIZE);
 	ensure(raw.len <= std.math.maxInt(u32) - prior.len);

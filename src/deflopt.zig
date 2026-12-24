@@ -275,7 +275,8 @@ test "optimizer memo: tree polish counts, nulls, ownership and mode" {
 const ClModel = encoding.Header;
 
 /// Optional research override. Null selects the bounded production policy;
-/// a session with zero evaluations selects the pre-extension reparse search.
+/// a session with zero evaluations selects the reparse search without
+/// completion feedback.
 pub const FeedbackSession = feedback.Session;
 // ── Exploration read grade ───────────────
 
@@ -997,7 +998,8 @@ fn polishBuild(st: *PolishState, seq: []const u8, clc: *const [19]i64) void {
 }
 
 /// Screen delta of seq[p] = w, priced inside the run-closed window
-/// [rp-1, rp+1] (exact for a single-site change — see unflate).
+/// [rp-1, rp+1]. Exact: one changed site can only split its own run or join
+/// it to a neighbour, and runs are priced independently.
 fn polishSiteDelta(st: *const PolishState, p: usize, w: u8, clc: *const [19]i64) i64 {
 	const rp: usize = st.pos2run[p];
 	const r0 = if (rp > 0) rp - 1 else rp;
@@ -1089,6 +1091,8 @@ fn polishMergeWins(wins: []PolishWin) usize {
 	return out;
 }
 
+/// Test oracle, for `polishSpanDelta`: the screen price of whole windows,
+/// recounting their runs from the sequence.
 fn polishPriceWins(seq: []const u8, wins: []const PolishWin, clc: *const [19]i64) i64 {
 	var bits: i64 = 0;
 	for (wins) |w| {
@@ -1104,7 +1108,8 @@ fn polishPriceWins(seq: []const u8, wins: []const PolishWin, clc: *const [19]i64
 	return bits;
 }
 
-/// Direct window-priced screen delta for multi-site moves. Restores seq.
+/// Test oracle for `polishSpanDeltaState`: the screen delta of a multi-site
+/// move by pricing its windows before and after. Restores seq.
 fn polishSpanDelta(seq: []u8, positions: []const usize, newvals: []const u8, clc: *const [19]i64) i64 {
 	var winbuf: [3]PolishWin = undefined;
 	for (positions, 0..) |p, q| winbuf[q] = polishWindow(seq, p);
@@ -4348,15 +4353,16 @@ const StoredRun = struct {
 		std.mem.writeInt(u16, field[2..4], ~n, .little);
 	}
 
-	/// End the run before anything else is written. Returns the bit index of
-	/// the last header when the run was rewritten, null when it stands.
+	/// End the run. What was written behind it, if anything, moves down by the
+	/// whole bytes the run gives up. Returns the bit index of the run's last
+	/// header when it was rewritten, null when it stands.
 	fn close(self: *StoredRun, w: *common.BitWriter) ?usize {
 		defer self.* = .{};
 		const need = (self.bytes + LIMIT - 1) / LIMIT;
 		std.debug.assert(self.blocks >= need);
 		if (self.blocks < 2 or self.blocks == need) return null;
 		const out = w.out.items;
-		std.debug.assert(w.cnt == 0 and out.len == self.end);
+		std.debug.assert(out.len > self.end or (out.len == self.end and w.cnt == 0));
 		std.debug.assert(out[self.header_bit / 8] >> @intCast(self.header_bit & 7) & 1 == 0);
 		// `read` walks the old blocks and `write` the new chunks. The first
 		// `k * LIMIT` bytes fill at least `k` old blocks, so when chunk `k`
@@ -4402,9 +4408,14 @@ const StoredRun = struct {
 		}
 		std.debug.assert(read == self.end and remaining == 0 and room == 0);
 		std.debug.assert(write == self.data + self.bytes + 5 * (need - 1));
+		// Only the stream's last block is final, so nothing follows a final run.
+		std.debug.assert(!final or out.len == self.end);
 		if (final) out[last_header / 8] |= @as(u8, 1) << @intCast(last_header & 7);
-		w.nbits -= (self.end - write) * 8;
-		w.out.shrinkRetainingCapacity(write);
+		const removed = self.end - write;
+		std.debug.assert(removed == 5 * (self.blocks - need));
+		std.mem.copyForwards(u8, out[write..], out[self.end..]);
+		w.nbits -= removed * 8;
+		w.out.shrinkRetainingCapacity(out.len - removed);
 		return last_header;
 	}
 };
@@ -4645,9 +4656,26 @@ const CutPaths = struct {
 		if (!(if (p.endsStored()) p.stored_cut else p.huffman_cut)) return false;
 		const saved = (if (is_stored) p.all_stored else p.all_huffman) - @min(p.huffman, p.stored);
 		const kept = if (p.endsStored()) p.stored_kept else p.huffman_kept;
-		return saved > 0 and (worth == 0 or saved * CUT_GUESS * worth >= kept);
+		return saved > 0 and worthwhile(saved * CUT_GUESS, worth, kept);
 	}
 };
+
+/// Whether saving `saved` is at least one part in `worth` of `searched`, both
+/// in one unit; a `worth` of 0 takes anything. The product is widened because
+/// the CLI accepts every `u32` worth.
+fn worthwhile(saved: i64, worth: u32, searched: i64) bool {
+	return worth == 0 or @as(i128, saved) * worth >= searched;
+}
+
+test "the worth of a cut is compared without overflow" {
+	const most = std.math.maxInt(u32);
+	const large = @as(i64, 1) << 40;
+	try std.testing.expect(worthwhile(large, most, large));
+	try std.testing.expect(!worthwhile(-large, most, large));
+	try std.testing.expect(worthwhile(2, 128, 256));
+	try std.testing.expect(!worthwhile(1, 128, 129));
+	try std.testing.expect(worthwhile(1, 0, std.math.maxInt(i64)));
+}
 
 /// How far `CutPaths.promising` lets the proposal prices understate a cut.
 const CUT_GUESS = 4;
@@ -4898,6 +4926,7 @@ const CutPlanner = struct {
 	/// Join neighbours while one block for both is no dearer than the two:
 	/// a proposal cuts where estimates say, and many of its cuts do not pay.
 	fn join(self: *CutPlanner, current: *Plan) !void {
+		std.debug.assert(self.free);
 		var joined = true;
 		while (joined and current.pieces.len > 1) {
 			joined = false;
@@ -4910,13 +4939,13 @@ const CutPlanner = struct {
 				// Try it in place: `b` becomes both, the rest moves down one.
 				current.pieces[b].end = old[1].end;
 				current.pieces[b].to = old[1].to;
-				current.pieces[b].stored = old[0].stored and old[1].stored;
 				std.mem.copyForwards(Piece, current.pieces[b + 1 .. count - 1], current.pieces[b + 2 .. count]);
 				std.mem.copyForwards(Block, current.parts[b + 1 .. count - 1], current.parts[b + 2 .. count]);
 				std.mem.copyForwards(i64, current.bits[b + 1 .. count - 1], current.bits[b + 2 .. count]);
 				var shorter: Plan = .{ .pieces = current.pieces[0 .. count - 1], .parts = current.parts[0 .. count - 1], .bits = current.bits[0 .. count - 1], .total = 0 };
-				// `price` flags the joined part final when it is now the last;
-				// a later last part moved down with its flag.
+				// `price` decides whether the joined piece is stored, and flags
+				// its part final when it is now the last; a later last part
+				// moved down with its flag.
 				try self.price(&shorter, b);
 				shorter.total = self.total(shorter.parts, shorter.bits);
 				if (shorter.total <= current.total) {
@@ -5068,7 +5097,7 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 				best = plan;
 				// Go on only with a plan that could still be taken.
 				const saved = cost - plan.total + CUT_HOPE;
-				if (saved <= 0 or (options.cut_worth != 0 and saved * options.cut_worth < CutPlanner.searched(plan))) {
+				if (saved <= 0 or !worthwhile(saved, options.cut_worth, CutPlanner.searched(plan))) {
 					best = null;
 					break;
 				}
@@ -5107,7 +5136,7 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 	candidates: for ([_]?CutPlanner.Plan{ stored_cuts[0], stored_cuts[1], split }) |candidate| {
 		const plan = candidate orelse continue;
 		if (plan.total >= cost) continue;
-		if (options.cut_worth != 0 and (cost - plan.total) * options.cut_worth < CutPlanner.searched(plan)) continue;
+		if (!worthwhile(cost - plan.total, options.cut_worth, CutPlanner.searched(plan))) continue;
 		// The same pieces as the same kinds of block need one search.
 		same: for (plans[0..count]) |taken| {
 			if (taken.pieces.len != plan.pieces.len) continue;
@@ -5280,8 +5309,7 @@ fn boundaryRound(options: Options, a: std.mem.Allocator, stream: []const u8) def
 	var iteration_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer iteration_arena.deinit();
 	const ia = iteration_arena.allocator();
-	const original = try deflasm.parseDeflate(ia, stream);
-	if (original.len == 0) return null;
+	const original = (try boundary.parseWithin(ia, stream, boundary.MAX_DECODED)) orelse return null;
 	const original_dec = try boundary.decode(ia, original);
 	// Candidate matches come from the incumbent for the whole round; later
 	// iterations can only shorten or drop them, so their own tokens stay reachable.
@@ -5819,8 +5847,10 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 	var run: HuffmanRun = .{};
 	defer run.deinit();
 	// Open while `run` is empty: a Huffman result closes it before it is
-	// appended or written. An open run ends on a byte boundary, and closing
-	// removes whole bytes, so the offsets handed to searches do not depend on it.
+	// appended or written. A stored result closes it only if `emitBlock` cut
+	// it, which is known once its pieces are written behind the run. An open
+	// run ends on a byte boundary, and closing removes whole bytes, so the
+	// offsets handed to searches do not depend on it.
 	var stored_run: StoredRun = .{};
 	var rechunked = false;
 	const helped = first_pass and Ahead.usable(options);
@@ -5872,7 +5902,8 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		if (run.blocks != 0 and (res.block.body != .huff or !sameCodebooks(run.header.body.huff, res.block.body.huff))) {
 			_ = try run.emit(options, &w, &cfg_scratch, &states);
 			const actual: u3 = @intCast(w.totalBits() & 7);
-			if (actual != offset) res = try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], actual);
+			// An offset-free result is what this search would return as well.
+			if (actual != offset and !res.offset_free) res = try optimizeBlock(options, scratch.allocator(), &cfg_scratch, &states, b, window[0..wlen], actual);
 		}
 		if (res.block.body == .huff) {
 			if (stored_run.close(&w)) |_| rechunked = true;
@@ -5886,7 +5917,10 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 			if (res.block.body == .stored) {
 				// A stored result written in pieces is not one block of a run.
 				if (emitted.split) {
+					const written = w.totalBits();
 					if (stored_run.close(&w)) |_| rechunked = true;
+					// The pieces moved down, and their last header with them.
+					last_header = emitted.last_header - (written - w.totalBits());
 				} else stored_run.add(&w, emitted.last_header, res.block.body.stored.len);
 			}
 		}
@@ -6610,7 +6644,8 @@ pub const Padding = enum {
 /// Search policy and optional caller-owned work storage. Neither is global.
 pub const Options = struct {
 	/// Neither placement dominates in size; `record` is faster on blocks that
-	/// use few length symbols (spec, "Advertised literal/length span").
+	/// use few length symbols, where `candidates` builds a header for every
+	/// unused literal/length count on every candidate.
 	padding: Padding = .candidates,
 	/// Additional work steps per starting point; null runs to exhaustion.
 	search_budget: ?usize = 0,
@@ -6639,8 +6674,8 @@ pub const Options = struct {
 	/// Also propose cutting each result into blocks of any kind at the
 	/// positions `proposeSplits` estimates (`emitBlock`). Unset, it follows
 	/// `reparse`: a search without reparsing is asked for to be quick, and
-	/// splitting there costs about two fifths more time, so there it has to
-	/// be asked for as well. Read it through `splits`.
+	/// splitting there costs about half as much CPU time again, so there it
+	/// has to be asked for as well. Read it through `splits`.
 	split: ?bool = null,
 	/// `emitBlock` takes a cut that saves at least one bit in this many of
 	/// the bits it sends back to the block search; 0 takes any strict gain.
@@ -7063,6 +7098,35 @@ test "a stored run is rewritten with the fewest blocks its bytes need" {
 	};
 }
 
+test "a stored run is rewritten in front of a stored result cut into pieces" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0xc105e);
+	const random = prng.random();
+	// Two stored blocks where one would do, then one of sixteen byte values
+	// in front of noise: its search answers stored, and the text is cut off.
+	// The run is known to be over only once those pieces are written.
+	const run = 10_000;
+	const text = 1000;
+	const sizes = [_]usize{ 5_000, 5_000, text + 20_000, 3_000 };
+	for (0..3) |_| {
+		const raw = try a.alloc(u8, run + text + 23_000);
+		random.bytes(raw);
+		for (raw[run..][0..text]) |*b| b.* = random.uintLessThan(u8, 16);
+		for ([_]usize{ raw.len - 3_000, raw.len }) |size| for (0..8) |lead| for (0..3) |tail| for ([_]bool{ true, false }) |discover| {
+			const options: Options = .{ .reparse = discover };
+			const input = try storedRunStream(a, raw[0..size], &sizes, lead, @intCast(tail));
+			errdefer std.debug.print("size {} lead {} tail {} reparse {}\n", .{ size, lead, tail, discover });
+			const output = try optimizeDeflateBytes(options, a, input);
+			try std.testing.expect(inflateEql(input, output));
+			// About half of the text's bytes, and the header of the block the run loses.
+			try std.testing.expect(output.len + 400 < input.len);
+			try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
+		};
+	}
+}
+
 test "a rewritten stored run is searched in the same call" {
 	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 	defer arena.deinit();
@@ -7156,8 +7220,8 @@ test "bytes cheaper stored are cut out of a Huffman block" {
 		const output = try optimizeDeflateBytes(options, a, whole);
 		errdefer std.debug.print("pieces {} first {s} reparse {}: whole {} separate {} output {}\n", .{ pieces.len, @tagName(pieces[0].kind), discover, whole.len, want.len, output.len });
 		try std.testing.expect(inflateEql(whole, output));
-		// The cut is placed by token prices under the whole block's code and
-		// may sit a few bytes from the piece boundary.
+		// The cut is proposed from estimated prices and settled by bounded
+		// exact moves; it may sit a few bytes from the piece boundary.
 		try std.testing.expect(output.len <= want.len + 4);
 		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
 	};
@@ -7185,6 +7249,7 @@ test "split proposals cut where the symbols change and nowhere in even data" {
 		for (starts, 0..) |*s, i| s.* = i;
 		const pieces = try proposeSplits(a, tokens, starts);
 		if (case.sizes.len == 1) {
+			try std.testing.expect(pieces == null);
 			// Even data cut in four anyway: the exact prices must join it
 			// back into one block, the final flag on it.
 			var planner: CutPlanner = .{ .a = a, .options = .{ .split = true }, .block = try (Polisher{}).encoder().complete(a, tokens, true, .{}),
