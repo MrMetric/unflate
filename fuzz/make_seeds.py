@@ -90,6 +90,26 @@ def png(width, height, pixels, level, idat_split, aux):
 	return out + png_chunk(b"IEND", b"")
 
 
+def short_window_pngs():
+	"""Zlib streams declaring a 512-byte window over rows that repeat 601 bytes
+	apart: the optimizer finds the repeats and has to declare a larger one.
+	A still image with a text chunk, and an animation with split frames."""
+	width, height = 600, 3
+	row = b"\x00" + bytes(random.Random(1950).randrange(256) for _ in range(width))
+	c = zlib.compressobj(9, zlib.DEFLATED, 9)
+	z = c.compress(row * height) + c.flush()
+	start = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+	idat, end = png_chunk(b"IDAT", z), png_chunk(b"IEND", b"")
+	yield start + png_chunk(b"zTXt", b"Comment\x00\x00" + z) + idat + end
+
+	def control(seq):
+		return png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, width, height, 0, 0, 1, 30, 0, 0))
+
+	half = len(z) // 2
+	yield (start + png_chunk(b"acTL", struct.pack(">II", 2, 0)) + control(0) + idat + control(1)
+		+ png_chunk(b"fdAT", struct.pack(">I", 2) + z[:half]) + png_chunk(b"fdAT", struct.pack(">I", 3) + z[half:]) + end)
+
+
 def pngs():
 	rnd = random.Random(2083)
 	for w, h in ((1, 1), (8, 8), (32, 16), (40, 40)):
@@ -158,7 +178,7 @@ def main():
 		add("gzip", gzip_member(data, raw))
 	members = [gzip_named(d, deflate(d, 6, zlib.Z_DEFAULT_STRATEGY)) for d in list(samples())[3:6]]
 	add("gzip", b"".join(members))
-	for blob in pngs():
+	for blob in (*pngs(), *short_window_pngs()):
 		add("png", blob)
 	for blob in zips():
 		add("zip", blob)

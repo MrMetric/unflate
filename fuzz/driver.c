@@ -2,9 +2,10 @@
  *
  * Every input runs through the optimizer, valid or not, so parser crashes on
  * malformed input are reachable. When zlib/libzip accept the input, the
- * output must decode with them to the same content (and a container must not
- * grow). Those decoders are independent of the optimizer's own
- * std.compress.flate check, so a corruption that check misses still aborts.
+ * output must decode with them to the same content, a container must not grow,
+ * and every zlib stream must stay inside the window its header declares. Those
+ * decoders are independent of the optimizer's own std.compress.flate check, so
+ * a corruption that check misses still aborts.
  *
  * Environment:
  *   UNFLATE_FUZZ_TARGET          deflate (default) | gzip | png | zip
@@ -145,29 +146,65 @@ static enum status inflate_gzip(const uint8_t *in, size_t len, struct buf *plain
 	return VALID;
 }
 
+/* Whether every match of a valid zlib stream lies within the window its header
+ * declares (256 << CINFO bytes). A decoder may keep only that much history, as
+ * libpng does, and then rejects a longer distance. zlib itself compares a
+ * distance with the history it has at hand, and that includes everything
+ * written by the current inflate() call, whatever the header says. With room
+ * for one byte per call, the history at every match is exactly the declared
+ * window, or the whole output while that is shorter. */
+static int window_holds(const uint8_t *in, size_t len)
+{
+	if (in[0] >> 4 == 7) return 1; /* 32 KiB: DEFLATE has no longer distance */
+	z_stream z;
+	memset(&z, 0, sizeof z);
+	if (inflateInit2(&z, 0) != Z_OK) fail("inflateInit2"); /* 0: the header's window */
+	z.next_in = (Bytef *)in;
+	z.avail_in = len;
+	int rc;
+	do {
+		uint8_t byte;
+		z.next_out = &byte;
+		z.avail_out = 1;
+		rc = inflate(&z, Z_NO_FLUSH);
+	} while (rc == Z_OK);
+	inflateEnd(&z);
+	return rc == Z_STREAM_END;
+}
+
 /* ── PNG canonical form ──
  * Chunk sequence with each consecutive IDAT run joined and decoded, and the
- * compressed text of zTXt, iCCP and compressed iTXt decoded. An auxiliary
- * stream that does not decode is kept raw (the optimizer must keep it
- * verbatim). The optimizer may merge IDAT chunks, so their split is not part
- * of the form. IDAT is decoded as libpng decodes it: the zlib stream must end
- * with a valid Adler-32, and bytes after it are ignored. */
+ * compressed text of zTXt, iCCP and compressed iTXt decoded. After IDAT, each
+ * consecutive fdAT run (an APNG frame) is joined and decoded too. An auxiliary
+ * or frame stream that does not decode is kept raw (the optimizer must keep it
+ * verbatim). The optimizer may merge IDAT and fdAT chunks, so their split is
+ * not part of the form; neither are the sequence numbers inside a frame, and
+ * the numbers of fcTL and of a frame's first fdAT are taken less the fdAT
+ * chunks before them. iDOT holds offsets into the encoded image data; the
+ * optimizer drops it, so it is left out. IDAT is decoded as libpng decodes it:
+ * the zlib stream must end with a valid Adler-32, and bytes after it are
+ * ignored.
+ *
+ * With `output` set, a decoded zlib stream that leaves its declared window
+ * aborts. Inputs are not held to that: the optimizer corrects the header of a
+ * stream it accepts. Streams kept raw are not checked. */
 
 static uint32_t rd32(const uint8_t *p)
 {
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-/* Offset of the zlib stream inside an auxiliary chunk, or -1. */
+/* Offset of the zlib stream inside an auxiliary chunk, or -1. A compression
+ * method other than 0 is not zlib, whatever the bytes look like. */
 static long aux_stream_offset(const uint8_t *type, const uint8_t *d, size_t n)
 {
 	const uint8_t *nul = memchr(d, 0, n);
 	if (!nul) return -1;
 	size_t k = nul - d + 1;
 	if (!memcmp(type, "zTXt", 4) || !memcmp(type, "iCCP", 4))
-		return k + 1 <= n ? (long)(k + 1) : -1;
+		return k + 1 <= n && d[k] == 0 ? (long)(k + 1) : -1;
 	if (!memcmp(type, "iTXt", 4)) {
-		if (k + 2 > n || d[k] != 1) return -1; /* uncompressed */
+		if (k + 2 > n || d[k] != 1 || d[k + 1] != 0) return -1; /* uncompressed, or not zlib */
 		k += 2;
 		for (int field = 0; field < 2; field++) {
 			nul = memchr(d + k, 0, n - k);
@@ -179,23 +216,39 @@ static long aux_stream_offset(const uint8_t *type, const uint8_t *d, size_t n)
 	return -1;
 }
 
-/* Exactly one zlib stream filling the slice. */
-static enum status inflate_exact(const uint8_t *in, size_t len, struct buf *plain)
+/* Append the decoded zlib stream at the start of the slice. `exact` requires
+ * that it fill the slice. */
+static enum status put_zlib(struct buf *form, const uint8_t *in, size_t len, int exact, int output)
 {
+	struct buf plain = { 0 };
 	size_t used;
-	enum status st = inflate_one(in, len, 15, plain, &used);
-	if (st == VALID && used != len) return INVALID;
+	enum status st = inflate_one(in, len, 15, &plain, &used);
+	if (st == VALID && exact && used != len) st = INVALID;
+	if (st == VALID && output && !window_holds(in, used))
+		fail("output zlib stream exceeds its declared window");
+	if (st == VALID && !(put(form, "Z", 1) && put_u32(form, plain.n) && put(form, plain.p, plain.n)))
+		st = TOO_BIG;
+	free(plain.p);
 	return st;
 }
 
-static enum status png_canon(const uint8_t *in, size_t len, struct buf *form)
+/* The same for a stream that is kept raw when it does not decode. */
+static enum status put_optional_zlib(struct buf *form, const uint8_t *in, size_t len, int output)
+{
+	enum status st = put_zlib(form, in, len, 1, output);
+	if (st != INVALID) return st;
+	return put(form, "R", 1) && put_u32(form, len) && put(form, in, len) ? VALID : TOO_BIG;
+}
+
+static enum status png_canon(const uint8_t *in, size_t len, int output, struct buf *form)
 {
 	static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
 	if (len < 8 || memcmp(in, sig, 8)) return INVALID;
-	struct buf idat = { 0 };
+	struct buf run = { 0 }; /* the open IDAT or fdAT run */
 	enum status st = VALID;
 	size_t pos = 8;
-	int in_idat = 0;
+	int in_idat = 0, in_frame = 0, seen_idat = 0;
+	uint32_t frame_chunks = 0;
 	while (st == VALID && pos < len) {
 		if (len - pos < 12) { st = INVALID; break; }
 		size_t n = rd32(in + pos);
@@ -205,36 +258,46 @@ static enum status png_canon(const uint8_t *in, size_t len, struct buf *form)
 		pos += 12 + n;
 		int is_idat = !memcmp(type, "IDAT", 4);
 		if (in_idat && !is_idat) {
-			struct buf plain = { 0 };
-			size_t used;
-			st = inflate_one(idat.p, idat.n, 15, &plain, &used);
-			if (st == VALID && !(put(form, "IDAT", 4) && put_u32(form, plain.n) && put(form, plain.p, plain.n)))
-				st = TOO_BIG;
-			free(plain.p);
-			idat.n = 0;
+			st = put(form, "IDAT", 4) ? put_zlib(form, run.p, run.n, 0, output) : TOO_BIG;
+			run.n = 0;
 		}
 		in_idat = is_idat;
 		if (is_idat) {
-			if (!put(&idat, d, n)) st = TOO_BIG;
+			seen_idat = 1;
+			if (!put(&run, d, n)) st = TOO_BIG;
 			continue;
 		}
-		if (st != VALID) break;
-		long off = aux_stream_offset(type, d, n);
-		struct buf plain = { 0 };
-		int decoded = off >= 0 && inflate_exact(d + off, n - off, &plain) == VALID;
-		if (decoded) {
-			if (!(put(form, type, 4) && put(form, "Z", 1) && put_u32(form, off) && put(form, d, off)
-			      && put_u32(form, plain.n) && put(form, plain.p, plain.n)))
-				st = TOO_BIG;
-		} else {
-			if (!(put(form, type, 4) && put(form, "R", 1) && put_u32(form, n) && put(form, d, n)))
-				st = TOO_BIG;
+		if (!memcmp(type, "iDOT", 4)) continue;
+		int is_frame = seen_idat && !memcmp(type, "fdAT", 4);
+		if (st == VALID && in_frame && !is_frame) {
+			st = put_optional_zlib(form, run.p, run.n, output);
+			run.n = 0;
 		}
-		free(plain.p);
+		if (st != VALID) break;
+		int sequenced = is_frame || (seen_idat && !memcmp(type, "fcTL", 4));
+		if (sequenced && n < 4) { st = INVALID; break; }
+		if (is_frame) {
+			if (!in_frame && !(put(form, "fdAT", 4) && put_u32(form, rd32(d) - frame_chunks))) st = TOO_BIG;
+			if (!put(&run, d + 4, n - 4)) st = TOO_BIG;
+			in_frame = 1;
+			frame_chunks++;
+			continue;
+		}
+		in_frame = 0;
+		if (sequenced) {
+			if (!(put(form, type, 4) && put_u32(form, n) && put_u32(form, rd32(d) - frame_chunks) && put(form, d + 4, n - 4)))
+				st = TOO_BIG;
+			continue;
+		}
+		long off = aux_stream_offset(type, d, n);
+		size_t plain = off >= 0 ? (size_t)off : n;
+		if (!(put(form, type, 4) && put_u32(form, plain) && put(form, d, plain))) st = TOO_BIG;
+		else if (off >= 0) st = put_optional_zlib(form, d + off, n - off, output);
+		else if (!put(form, "N", 1)) st = TOO_BIG;
 	}
-	/* A file ending inside an IDAT run has no IEND; the optimizer rejects it. */
-	if (st == VALID && in_idat) st = INVALID;
-	free(idat.p);
+	/* A file ending inside a run has no IEND; the optimizer rejects it. */
+	if (st == VALID && (in_idat || in_frame)) st = INVALID;
+	free(run.p);
 	return st;
 }
 
@@ -375,21 +438,24 @@ static void fixup_zlib(uint8_t *p, size_t len)
 static void fixup_png(uint8_t *p, size_t len)
 {
 	if (len < 8 || memcmp(p, "\x89PNG\r\n\x1a\n", 8)) return;
-	/* Chunk data offsets, in file order; IDAT runs are reassembled in `run`. */
-	struct { size_t off, n; int idat; } chunks[4096];
+	/* Chunk data offsets, in file order; IDAT and fdAT runs are reassembled in
+	 * `run`, fdAT without its sequence number (`skip`). */
+	struct { size_t off, n, skip; int kind; } chunks[4096];
 	size_t count = 0;
 	for (size_t pos = 8; len - pos >= 12 && count < 4096;) {
 		size_t n = rd32(p + pos);
 		if (n > len - pos - 12) break;
 		chunks[count].off = pos + 8;
 		chunks[count].n = n;
-		chunks[count].idat = !memcmp(p + pos + 4, "IDAT", 4);
+		int frame = n >= 4 && !memcmp(p + pos + 4, "fdAT", 4);
+		chunks[count].kind = !memcmp(p + pos + 4, "IDAT", 4) ? 1 : frame ? 2 : 0;
+		chunks[count].skip = frame ? 4 : 0;
 		count++;
 		pos += 12 + n;
 	}
 	struct buf run = { 0 };
 	for (size_t i = 0; i < count; i++) {
-		if (!chunks[i].idat) {
+		if (!chunks[i].kind) {
 			uint8_t *d = p + chunks[i].off;
 			long off = aux_stream_offset(d - 4, d, chunks[i].n);
 			if (off >= 0) fixup_zlib(d + off, chunks[i].n - off);
@@ -397,10 +463,15 @@ static void fixup_png(uint8_t *p, size_t len)
 		}
 		size_t j = i;
 		run.n = 0;
-		while (j < count && chunks[j].idat && put(&run, p + chunks[j].off, chunks[j].n)) j++;
-		if (j < count && chunks[j].idat) break; /* run over the size cap */
+		while (j < count && chunks[j].kind == chunks[i].kind
+		       && put(&run, p + chunks[j].off + chunks[j].skip, chunks[j].n - chunks[j].skip)) j++;
+		if (j < count && chunks[j].kind == chunks[i].kind) break; /* run over the size cap */
 		fixup_zlib(run.p, run.n);
-		for (size_t k = i, at = 0; k < j; at += chunks[k].n, k++) memcpy(p + chunks[k].off, run.p + at, chunks[k].n);
+		for (size_t k = i, at = 0; k < j; k++) {
+			size_t n = chunks[k].n - chunks[k].skip;
+			if (n) memcpy(p + chunks[k].off + chunks[k].skip, run.p + at, n);
+			at += n;
+		}
 		i = j - 1;
 	}
 	free(run.p);
@@ -412,13 +483,15 @@ static void fixup_png(uint8_t *p, size_t len)
 
 /* ── one input ── */
 
-static enum status reference(enum target t, const uint8_t *in, size_t len, struct buf *form)
+/* `output` marks bytes the optimizer wrote (see the PNG canonical form); PNG is
+ * the only target with zlib streams. */
+static enum status reference(enum target t, const uint8_t *in, size_t len, int output, struct buf *form)
 {
 	size_t used;
 	switch (t) {
 	case T_DEFLATE: return inflate_one(in, len, -15, form, &used);
 	case T_GZIP: return inflate_gzip(in, len, form);
-	case T_PNG: return png_canon(in, len, form);
+	case T_PNG: return png_canon(in, len, output, form);
 	case T_ZIP: return zip_canon(in, len, form);
 	}
 	fail("unknown target");
@@ -441,7 +514,7 @@ static void run_one(const uint8_t *given, size_t len)
 		if (!f || fwrite(in, 1, len, f) != len || fclose(f)) fail("cannot write UNFLATE_FUZZ_WRITE_FIXED");
 	}
 	struct buf before = { 0 }, after = { 0 };
-	enum status st = reference(target, in, len, &before);
+	enum status st = reference(target, in, len, 0, &before);
 	if (st == TOO_BIG) {
 		note("skipped: reference output over the size cap");
 		goto done;
@@ -468,7 +541,7 @@ static void run_one(const uint8_t *given, size_t len)
 		if (strict && !verbatim) fail("optimizer re-encoded input the reference rejects");
 		note(verbatim ? "passed through (reference rejects)" : "re-encoded (reference rejects)");
 	} else {
-		enum status st2 = reference(target, out, (size_t)r, &after);
+		enum status st2 = reference(target, out, (size_t)r, 1, &after);
 		if (st2 == INVALID) fail("output rejected by reference decoder");
 		if (st2 == TOO_BIG) fail("output decodes larger than input");
 		if (!same(&before, &after)) fail("output content differs from input");
