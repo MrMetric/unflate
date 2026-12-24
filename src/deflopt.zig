@@ -35,6 +35,10 @@ const MAX_NEAR_TIES: usize = 8;
 /// Bound retained scratch capacity so one pathological block does not pin
 /// memory for the rest of a file. Excess capacity is released at the next reset.
 const SCRATCH_RETAIN_LIMIT: usize = 8 << 20;
+/// The same for each arena a thread keeps between searches under a memory
+/// budget. What it keeps is outside every reservation until its next search,
+/// whose reservation has at least 12 MiB for it.
+const IDLE_RETAIN_LIMIT: usize = 2 << 20;
 const SCRATCH_RESET: std.heap.ArenaAllocator.ResetMode = .{ .retain_with_limit = SCRATCH_RETAIN_LIMIT };
 
 /// Scratch for cost-only header builds in the leaf routines that reset it
@@ -3612,61 +3616,124 @@ const BlockSearch = struct {
 	}
 };
 
-/// Bytes one block search of the ordinary schedule is expected to hold at its
-/// peak, for `MemoryPressure.reserve`. Fitted from above to measurements: peak
-/// RSS at `-j1` of 1,182 single-block inputs (the 300 largest corpus blocks and
-/// 900 at random), less the 2.5 MB an idle process holds. No sample exceeds
-/// it. The largest per decoded-size bucket, in MB rounded up, and the two
-/// samples that came closest to the default formula:
-///
-///     decoded up to  4 KiB  32 KiB  128 KiB  256 KiB  512 KiB  1 MiB  2 MiB
-///     default         16     14      30       38       65      104     14
-///     --fast           3      4      11        9        8       13     14
-///
-///     87,989 bytes: 29.7 MB        772,628 bytes: 93.3 MB
-///
-/// Most searches hold far less (half of them under 0.4 of this), so a
-/// budget that binds runs fewer searches at once than would fit. That is the
-/// price of deciding before a search starts: once it runs it cannot be made
-/// to give memory back. Above `REPARSE_MAX_RAW` nothing is reparsed, so both
-/// modes take the second formula there. Not covered: extended work
-/// (`search_budget` other than 0) grows past this without bound, and
-/// `MemoryPressure.high` stops it instead.
-///
-/// `multi_start` runs up to three searches one after another, so a block's
-/// peak is the largest of theirs, and the all-literal start is the heavy one
-/// on large blocks: 292 of the samples below pass the default formula. Its
-/// slope of 256 bytes per decoded byte, never below the default's, is fitted
-/// from above too, not derived: peak RSS at `-j1` of `--multi-start` over 900
-/// single-block inputs up to `REPARSE_MAX_RAW` (the 300 largest corpus blocks,
-/// 166,987 to 910,552 bytes, and 600 at random from the rest), less the same
-/// 2.5 MB. No sample exceeds it; the smallest slope that covers them all is
-/// 212. The largest per bucket in MB, default and multi-start from the same
-/// runs, and the samples closest to the formula:
-///
-///     decoded up to  4 KiB  32 KiB  128 KiB  256 KiB  512 KiB  1 MiB
-///     default         18     14      22       42       68      108
-///     --multi-start   19     17      31       62      120      210
-///
-///     2,328 bytes: 18.5 MB (0.86)  194,842 bytes: 61.5 MB (0.87)
-///     893,211 bytes: 209.6 MB (0.84)
-fn expectedBytes(options: Options, raw_len: usize) usize {
-	if (options.reparse and raw_len <= REPARSE_MAX_RAW) {
-		const per_byte: usize = if (options.multi_start and raw_len <= MULTI_START_MAX_RAW) 256 else 112;
-		return (20 << 20) + per_byte * raw_len;
+/// What a block search's memory grows with, read off the block before the
+/// search starts.
+const SearchSize = struct {
+	/// Decoded bytes.
+	raw: usize,
+	literals: usize,
+	matches: usize,
+
+	/// `raw` is the number of bytes `block` decodes to.
+	fn of(block: Block, raw: usize) SearchSize {
+		const tokens = switch (block.body) {
+			// The search reads a stored block as one literal a byte.
+			.stored => return .{ .raw = raw, .literals = raw, .matches = 0 },
+			.huff => |h| h.tokens,
+		};
+		var literals: usize = 0;
+		for (tokens) |token| literals += @intFromBool(token == .lit);
+		return .{ .raw = raw, .literals = literals, .matches = tokens.len - literals };
 	}
-	return (12 << 20) +| 2 *| raw_len;
+};
+
+/// Bytes one block search of the ordinary schedule is expected to hold at its
+/// peak, for `MemoryPressure.reserve`: an estimate fitted from above to
+/// measurements, not a derived bound. An input can exceed it.
+///
+/// What it charges for. A search keeps several copies of the token stream at
+/// eight bytes a token, in arenas that grow by half: `optimizeBlockCfg` and
+/// `buildStreamPortfolio` hold one per candidate stream. A match costs more
+/// than a literal: its `MatchInfo` and histogram (`precomputeMatchLits`), and
+/// the literals it becomes in the streams that take it apart, up to one per
+/// decoded byte. That is why a match is charged several times what a literal
+/// is; the worst inputs are bytes of which nine in ten are equal, whose
+/// matches cost about what their literals do. A reparsed block adds the match
+/// graph (up to thirty edges a position), the shortest path's arrays and the
+/// parses, which follow decoded bytes and tokens. Above `REPARSE_MAX_RAW`
+/// nothing is reparsed, so every mode takes the second formula there.
+///
+/// Measured: peak RSS at `-j1` of single-block inputs from the process's start
+/// to the end of its first search, less the 2.5 MB an idle process holds, so
+/// the input and its parsed block are included. 2,400 corpus blocks (the 300
+/// largest, 2,100 at random) and 323 generated inputs in all three modes, and
+/// 2,080 more generated ones with `--fast`, 933 of them by default as well. The
+/// generated ones are literals only, uniform and skewed bytes over small
+/// alphabets, text, machine code, hex, base64 and random data with repeats,
+/// 4 KiB to 4 MiB, each as one fixed block. The constants were fixed before
+/// the last 360 of them were drawn. No sample exceeds the result. The largest
+/// peaks in MB, corpus / generated:
+///
+///     decoded up to  32 KiB  128 KiB  256 KiB  512 KiB   1 MiB    2 MiB
+///     default         17/21    32/42    41/78   69/172  108/335   15/564
+///     --fast           6/10    14/33    10/60    9/118   13/291   17/571
+///     --multi-start   21/22    34/48    61/94  119/186  215/366   17/565
+///
+/// The samples closest to it: `--multi-start`, 1,958 bytes, 21 of 22 MB;
+/// `--fast`, skewed bytes, 1.35 MB decoded, 218 of 242 MB; by default, a corpus
+/// block, 772,628 bytes, 97 of 116 MB. The loosest are small or sparse blocks,
+/// which hold a tenth of it or less. That is the price of deciding before a
+/// search starts: once it runs it cannot be made to give memory back, so a
+/// budget that binds runs fewer searches at once than fit.
+///
+/// Not covered: extended work (`search_budget` other than 0), which grows
+/// without bound and which `MemoryPressure.high` stops instead, and what a
+/// thread holds outside its searches: the input file, the output, the parsed
+/// and decoded block it waits with (about 20 bytes a token), and what the
+/// boundary search uses.
+fn expectedBytes(options: Options, size: SearchSize) usize {
+	const reparsed = options.reparse and size.raw <= REPARSE_MAX_RAW;
+	const base: usize = if (reparsed) 20 << 20 else 12 << 20;
+	const per_literal: usize = if (reparsed) 240 else 160;
+	const per_byte: usize = if (!reparsed) 14 else if (options.multi_start) 232 else 96;
+	return base +| per_literal *| size.literals +| 1440 *| size.matches +| per_byte *| size.raw;
+}
+
+/// Bytes `emitBlock` is expected to hold while it plans cuts: the block, its
+/// decoded bytes, and prices, offsets and estimates of 21 bytes a token, in
+/// arenas that grow by half. The base covers what the thread's search arenas
+/// kept (`IDLE_RETAIN_LIMIT`).
+fn expectedPlanBytes(size: SearchSize) usize {
+	return (8 << 20) +| 64 *| (size.literals + size.matches) +| 6 *| size.raw;
+}
+
+/// Bytes it is expected to hold while it searches the pieces of plans it may
+/// take: that, the pieces found so far for up to three plans, and the largest
+/// search. A piece of a block too large to reparse can be small enough for it
+/// and need more than the whole block's search did.
+fn expectedPieceBytes(options: Options, size: SearchSize, plans: []const CutPlanner.Plan) usize {
+	var largest: usize = 0;
+	for (plans) |plan| for (plan.pieces, plan.parts) |piece, part| {
+		if (part.body == .huff) largest = @max(largest, expectedBytes(options, .of(part, piece.to - piece.from)));
+	};
+	return expectedPlanBytes(size) +| 40 *| (size.literals + size.matches) +| largest;
 }
 
 /// Search one block, holding a `MemoryPressure` reservation for it while
-/// `options.memory_pressure` is set.
+/// `options.memory_pressure` is set. `sub` and `states` hold nothing the
+/// caller needs, and are left with no more than their retained capacity: what
+/// the reservation covered is given back with it.
 fn optimizeBlock(options: Options, alloc: std.mem.Allocator, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, prior: []const u8, offset: u3) !OptResult {
 	const program = try ir.Program.decode(alloc, block, prior);
 	const pressure = options.memory_pressure orelse return searchBlock(options, alloc, sub, states, block, program, offset);
-	const bytes = expectedBytes(options, program.raw().len);
-	pressure.reserve(bytes);
+	const bytes = expectedBytes(options, .of(block, program.raw().len));
+	reserveIdle(pressure, bytes, sub, states);
 	defer pressure.release(bytes);
+	defer trimArenas(sub, states, .{ .retain_with_limit = IDLE_RETAIN_LIMIT });
 	return searchBlock(options, alloc, sub, states, block, program, offset);
+}
+
+/// Reserve `bytes`, giving the arenas' retained capacity back first if that
+/// means waiting: a waiting thread's memory is in nobody's reservation.
+fn reserveIdle(pressure: *MemoryPressure, bytes: usize, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator) void {
+	if (pressure.tryReserve(bytes)) return;
+	trimArenas(sub, states, .free_all);
+	pressure.reserve(bytes);
+}
+
+fn trimArenas(sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, mode: std.heap.ArenaAllocator.ResetMode) void {
+	_ = sub.reset(mode);
+	for (states) |*state| _ = state.reset(mode);
 }
 
 /// The block search proper, with `Options.multi_start`'s further searches.
@@ -5065,6 +5132,16 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 		.stored => |bytes| bytes,
 		.huff => (try ir.Program.decode(a, block, prior)).raw(),
 	};
+	const size: SearchSize = .of(block, raw.len);
+	var reserved: usize = 0;
+	if (options.memory_pressure) |pressure| {
+		reserved = expectedPlanBytes(size);
+		reserveIdle(pressure, reserved, sub, states);
+	}
+	defer if (options.memory_pressure) |pressure| {
+		trimArenas(sub, states, .{ .retain_with_limit = IDLE_RETAIN_LIMIT });
+		pressure.release(reserved);
+	};
 	var table: CutTable = .{ .prices = try a.alloc(u32, view.count()), .tokens = switch (block.body) {
 		.stored => try litTokens(a, raw),
 		.huff => |h| h.tokens,
@@ -5150,6 +5227,14 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 		count += 1;
 	}
 	if (count == 0) return emitWhole(w, block, prior);
+	// One reservation covers all the searches below, which run one after
+	// another. The planning's is given up first: a thread that waited while
+	// holding it could wait for another that does the same.
+	if (options.memory_pressure) |pressure| {
+		pressure.release(reserved);
+		reserved = expectedPieceBytes(options, size, plans[0..count]);
+		reserveIdle(pressure, reserved, sub, states);
+	}
 
 	// Search each plan's Huffman pieces at the offsets they will have.
 	const Searched = struct { blocks: []Block, histories: [][]const u8, total: i64 };
@@ -5166,7 +5251,7 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 				continue;
 			}
 			history.* = try windowAfter(a, prior, raw[0..piece.from]);
-			result.* = (try optimizeBlock(options, a, sub, states, part, history.*, at)).block;
+			result.* = (try searchBlock(options, a, sub, states, part, try ir.Program.decode(a, part, history.*), at)).block;
 			var bits = try blockCost(at, result.*);
 			// `emitWhole` stores a longer Huffman piece where that is cheaper.
 			if (result.body == .huff and piece.to - piece.from > StoredRun.LIMIT) bits = @min(bits, storedRegionCost(piece.to - piece.from, at));
@@ -5461,8 +5546,8 @@ const Ahead = struct {
 		offset: u3,
 		block: Block,
 		prior: []const u8,
-		/// Decoded bytes of `block`, which size its memory reservation.
-		raw_len: usize,
+		/// Sizes the memory reservation of `block`'s search.
+		size: SearchSize,
 		state: State = .ready,
 		failed: bool = false,
 		result: OptResult = undefined,
@@ -5662,7 +5747,7 @@ const Ahead = struct {
 	fn search(self: *Ahead, task: *Task) void {
 		var options = self.options;
 		options.stats = &task.stats;
-		defer if (options.memory_pressure) |pressure| pressure.release(expectedBytes(options, task.raw_len));
+		defer if (options.memory_pressure) |pressure| pressure.release(expectedBytes(options, task.size));
 		var sub = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 		defer sub.deinit();
 		var states = [_]std.heap.ArenaAllocator{ .init(std.heap.page_allocator), .init(std.heap.page_allocator) };
@@ -5672,7 +5757,7 @@ const Ahead = struct {
 			task.failed = true;
 			return;
 		};
-		std.debug.assert(program.raw().len == task.raw_len);
+		std.debug.assert(program.raw().len == task.size.raw);
 		task.result = searchBlock(options, a, &sub, &states, task.block, program, task.offset) catch {
 			task.failed = true;
 			return;
@@ -5688,7 +5773,7 @@ const Ahead = struct {
 		for (self.tasks.items) |task| {
 			if (task.state != .ready or task.index <= self.driver) continue;
 			if (self.options.memory_pressure) |pressure| {
-				if (!pressure.tryReserve(expectedBytes(self.options, task.raw_len))) return null;
+				if (!pressure.tryReserve(expectedBytes(self.options, task.size))) return null;
 			}
 			task.state = .running;
 			return task;
@@ -5752,7 +5837,7 @@ const Ahead = struct {
 		if (!wanted) return;
 		self.tasks.ensureUnusedCapacity(std.heap.page_allocator, 1) catch return self.stop();
 		const task = std.heap.page_allocator.create(Task) catch return self.stop();
-		task.* = .{ .arena = arena, .index = index, .offset = offset, .block = block, .prior = prior, .raw_len = program.raw().len,
+		task.* = .{ .arena = arena, .index = index, .offset = offset, .block = block, .prior = prior, .size = .of(block, program.raw().len),
 			.bytes = arena.queryCapacity() };
 		kept = true;
 		self.tasks.appendAssumeCapacity(task);
@@ -6263,7 +6348,7 @@ test "blocks searched ahead on lent threads give the sequential output and count
 		sequential.stats = &expected_stats;
 		var expected: std.ArrayList(u8) = .empty;
 		_ = try optimize(a, &expected, input, sequential, .none);
-		for ([_]usize{ 1, 2 * expectedBytes(mode, 400) }) |limit| {
+		for ([_]usize{ 1, 2 * expectedBytes(mode, .{ .raw = 400, .literals = 400, .matches = 0 }) }) |limit| {
 			var helpers = pool.Pool.init(3);
 			defer helpers.deinit();
 			for (0..5) |_| {
@@ -6428,49 +6513,65 @@ test "a block search waits for its memory reservation" {
 	try std.testing.expectEqual(@as(usize, 0), pressure.reserved);
 }
 
-test "expected search bytes cover the measured peaks and grow with the block" {
-	// Measured peaks (`expectedBytes`), in megabytes: the samples closest to
-	// the estimate at their exact sizes; the largest of any small block at
-	// size one, where the estimate is lowest; and the largest past the
-	// reparse scope at its first size.
-	const Row = struct { size: usize, default: f64, fast: f64 };
-	const rows = [_]Row{
-		.{ .size = 87_989, .default = 29.7, .fast = 10.8 },
-		.{ .size = 772_628, .default = 93.3, .fast = 8 },
-		.{ .size = 893_211, .default = 93.3, .fast = 12.8 },
-		.{ .size = 1, .default = 16, .fast = 4 },
-		.{ .size = REPARSE_MAX_RAW + 1, .default = 14, .fast = 14 },
-	};
-	for (rows) |row| {
-		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{}, row.size))) >= row.default * 1e6);
-		try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{ .reparse = false }, row.size))) >= row.fast * 1e6);
-	}
-	// The multi-start samples closest to its estimate, in megabytes. It is
-	// never below the default estimate, and is the default's past the scope.
-	const multi = [_][2]f64{ .{ 2_328, 18.5 }, .{ 194_842, 61.5 }, .{ 893_211, 209.6 } };
-	for (multi) |row| try std.testing.expect(@as(f64, @floatFromInt(expectedBytes(.{ .multi_start = true }, @intFromFloat(row[0])))) >= row[1] * 1e6);
-	var probe: usize = 0;
-	while (probe <= 2 * REPARSE_MAX_RAW) : (probe += 65_521)
-		try std.testing.expect(expectedBytes(.{ .multi_start = true }, probe) >= expectedBytes(.{}, probe));
-	try std.testing.expectEqual(expectedBytes(.{}, REPARSE_MAX_RAW + 1), expectedBytes(.{ .multi_start = true }, REPARSE_MAX_RAW + 1));
-	// Monotone within each formula; the default mode changes formula past the reparse scope.
-	const Range = struct { mode: Options, lo: usize, hi: usize };
-	const ranges = [_]Range{
-		.{ .mode = .{}, .lo = 0, .hi = REPARSE_MAX_RAW },
-		.{ .mode = .{}, .lo = REPARSE_MAX_RAW + 1, .hi = 4 << 20 },
-		.{ .mode = .{ .reparse = false }, .lo = 0, .hi = 4 << 20 },
-		.{ .mode = .{ .multi_start = true }, .lo = 0, .hi = REPARSE_MAX_RAW },
-	};
-	for (ranges) |range| {
-		var previous = expectedBytes(range.mode, range.lo);
-		var size = range.lo;
-		while (size < range.hi) {
-			size = @min(size + 4093, range.hi);
-			const bytes = expectedBytes(range.mode, size);
-			try std.testing.expect(bytes >= previous);
-			previous = bytes;
+test "a reservation follows the tokens of a block, not only its decoded bytes" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	// The same bytes as literals, as short matches and as long matches.
+	const size = 258 * 1024;
+	const Shape = enum { literals, short, long };
+	var sizes: [3]SearchSize = undefined;
+	for ([_]Shape{ .literals, .short, .long }, &sizes) |shape, *out| {
+		var tokens: std.ArrayList(Token) = .empty;
+		var at: usize = 0;
+		while (at < size) {
+			const length: u16 = if (at == 0 or shape == .literals) 1 else @intCast(@min(size - at, @as(usize, if (shape == .short) 3 else 258)));
+			// The last match may be too short to be one.
+			try tokens.append(a, if (length < 3) .{ .lit = 0 } else .{ .match = .{ .length = length, .distance = 1 } });
+			at += tokens.getLast().decodedLength();
 		}
+		const block = fixedHuffBlock(tokens.items, true);
+		out.* = .of(block, try block.decodedLength());
+		try std.testing.expectEqual(@as(usize, size), out.raw);
+		try std.testing.expectEqual(tokens.items.len, out.literals + out.matches);
 	}
+	const modes = [_]Options{ .{ .reparse = false }, .{}, .{ .multi_start = true } };
+	for (modes) |mode| {
+		const literals = expectedBytes(mode, sizes[0]);
+		const short = expectedBytes(mode, sizes[1]);
+		const long = expectedBytes(mode, sizes[2]);
+		// A search holds several copies of the token stream at eight bytes a
+		// token, so the dense forms differ from the sparse one by at least two.
+		try std.testing.expect(literals >= long + 16 * size);
+		try std.testing.expect(short >= long + 16 * size);
+		// A stored block is searched as literals.
+		const stored: SearchSize = .of(.{ .is_last = true, .body = .{ .stored = &.{} } }, size);
+		try std.testing.expectEqual(literals, expectedBytes(mode, stored));
+	}
+	// More work is never expected to need less: by mode, and by each count.
+	const steps = [_]usize{ 0, 1, 4096, 300_000, REPARSE_MAX_RAW, REPARSE_MAX_RAW + 1, 64 << 20 };
+	for (steps) |raw| for (steps) |literals| for (steps) |matches| {
+		const one: SearchSize = .{ .raw = raw, .literals = literals, .matches = matches };
+		for (modes[0..2], modes[1..]) |less, more| try std.testing.expect(expectedBytes(less, one) <= expectedBytes(more, one));
+		for (modes) |mode| {
+			for ([_]SearchSize{ .{ .raw = raw, .literals = literals + 1, .matches = matches }, .{ .raw = raw, .literals = literals, .matches = matches + 1 } }) |more| {
+				try std.testing.expect(expectedBytes(mode, one) < expectedBytes(mode, more));
+			}
+			// Past the reparse scope a search is of another, smaller kind.
+			if (raw != REPARSE_MAX_RAW) try std.testing.expect(expectedBytes(mode, one) < expectedBytes(mode, .{ .raw = raw + 1, .literals = literals, .matches = matches }));
+		}
+	};
+	// A piece of a block just past the reparse scope can need more than the whole.
+	const tail = 4096;
+	const most = REPARSE_MAX_RAW;
+	const all = try litTokens(a, try a.alloc(u8, most + tail));
+	const whole: SearchSize = .of(fixedHuffBlock(all, true), all.len);
+	var pieces = [_]Piece{ .{ .stored = false, .first = 0, .end = most, .from = 0, .to = most }, .{ .stored = false, .first = most, .end = all.len, .from = most, .to = all.len } };
+	var parts = [_]Block{ fixedHuffBlock(all[0..most], false), fixedHuffBlock(all[most..], true) };
+	var bits = [_]i64{ 0, 0 };
+	const piece = expectedBytes(.{}, .of(parts[0], most));
+	try std.testing.expect(piece > expectedBytes(.{}, whole));
+	try std.testing.expect(expectedPieceBytes(.{}, whole, &.{.{ .pieces = &pieces, .parts = &parts, .bits = &bits, .total = 0 }}) >= piece + expectedPlanBytes(whole));
 }
 
 test "preserved encoding costs and deep copies agree with assembly" {
@@ -6578,7 +6679,8 @@ pub const MemoryPressure = struct {
 	/// start). Must be cheap and safe to call from several threads.
 	refresh: ?*const fn (*MemoryPressure) void = null,
 	/// Every block search reserves the bytes it is expected to hold at its
-	/// peak (`expectedBytes`) before it starts and releases them when it ends.
+	/// peak (`expectedBytes`) before it starts and releases them when it ends,
+	/// and so does the writing of a result that may be cut (`emitBlock`).
 	/// Reservations total at most `limit`, except that one search may always
 	/// run: otherwise a block whose search alone exceeds the limit could never
 	/// be done. A pool thread reserves before it claims a task (`Ahead`), so
@@ -6589,6 +6691,8 @@ pub const MemoryPressure = struct {
 	limit: usize = std.math.maxInt(usize),
 	// Reservation state, under `mutex`; only the methods below touch it.
 	reserved: usize = 0,
+	/// The largest `reserved` has been.
+	most_reserved: usize = 0,
 	mutex: pool.Mutex = .{},
 	/// Broadcast by every `release`.
 	released: pool.Condition = .{},
@@ -6604,13 +6708,18 @@ pub const MemoryPressure = struct {
 		return self.reserved == 0 or bytes <= self.limit -| self.reserved;
 	}
 
+	fn add(self: *MemoryPressure, bytes: usize) void {
+		self.reserved += bytes;
+		self.most_reserved = @max(self.most_reserved, self.reserved);
+	}
+
 	/// Wait until `bytes` may be reserved, then reserve them. The caller holds
 	/// no reservation and no lock that a reservation holder could need.
 	pub fn reserve(self: *MemoryPressure, bytes: usize) void {
 		self.mutex.lock();
 		defer self.mutex.unlock();
 		while (!self.admits(bytes)) self.released.wait(&self.mutex);
-		self.reserved += bytes;
+		self.add(bytes);
 	}
 
 	/// Reserve `bytes` if `reserve` would not wait; false reserves nothing.
@@ -6618,7 +6727,7 @@ pub const MemoryPressure = struct {
 		self.mutex.lock();
 		defer self.mutex.unlock();
 		if (!self.admits(bytes)) return false;
-		self.reserved += bytes;
+		self.add(bytes);
 		return true;
 	}
 

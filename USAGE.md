@@ -189,9 +189,11 @@ unflate -j1 image.png    # 14.6 s
 unflate -j8 image.png    #  2.2 s, identical file
 ```
 
-`--memory M` keeps the whole process near M MiB by starting less work at once.
-The default is half of the memory available at start; `--memory 0` removes
-the limit.
+`--memory M` aims to keep the whole process near M MiB by starting less work at
+once. It is not a hard limit: the memory a block needs is estimated before work
+on it starts, one block is always worked on even if it alone needs more than M,
+and files waiting their turn take some memory too. The default is half of the
+memory available at start; `--memory 0` removes the limit.
 
 ## Other options
 

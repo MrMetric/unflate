@@ -148,6 +148,11 @@ const detect = containers.detect;
 fn sniffHead(head: []const u8) bool { return containers.sniff(head) != null; }
 
 var explore_stats_wanted: bool = false;
+/// Whether to report what the run reserved at most: with `--explore-stats`
+/// under a budget the user named. It is no per-input counter and depends on
+/// the schedule, so a run under the default budget prints what one without
+/// a budget does.
+var reservations_wanted: bool = false;
 /// Set before any optimization and never moved: searches hold its signal.
 var governor: ?memory.Governor = null;
 var memory_stops: std.atomic.Value(usize) = .init(0);
@@ -177,6 +182,7 @@ fn holdHelpers() bool {
 fn startGovernor(limit: memory.Limit, threads: usize) void {
 	governor = memory.Governor.init(limit, threads);
 	if (governor) |*running| {
+		reservations_wanted = explore_stats_wanted and limit == .bytes;
 		options.stream.memory_pressure = &running.signal;
 	} else if (limit == .bytes) {
 		fdPrint(2, "warning: --memory has no effect: the system does not report its available memory\n", .{});
@@ -186,6 +192,7 @@ fn startGovernor(limit: memory.Limit, threads: usize) void {
 /// Say when searches were cut short: the output is valid and no larger than
 /// the input, but a rerun with more memory could be smaller.
 fn finish(code: u8) noreturn {
+	if (reservations_wanted) fdPrint(2, "memory-stats peak_reserved_bytes={d}\n", .{governor.?.signal.most_reserved});
 	const stops = memory_stops.load(.monotonic);
 	if (stops != 0) {
 		if (options.stream.search_memory) |limit|
@@ -719,8 +726,8 @@ const HELP =
 	\\                    0 disables extra exploration; later options override earlier ones
 	\\  --search-memory M stop a block's extra exploration once its search state exceeds
 	\\                    M MiB (default: unlimited); applies per worker thread
-	\\  --memory M        keep the whole process near M MiB: block searches start
-	\\                    only while their expected memory fits (one always may);
+	\\  --memory M        aim to keep the whole process near M MiB: block searches
+	\\                    start only while their expected memory fits (one always may);
 	\\                    when it is over, or the system runs short, extra
 	\\                    exploration stops with its best result and new files
 	\\                    wait (default: auto, half of the memory available at
