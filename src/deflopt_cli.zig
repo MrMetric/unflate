@@ -563,7 +563,8 @@ const HELP =
 	\\  --allow-growth    write results even without byte savings (default: off)
 	\\  --discard-unsafe-chunks  omit unknown unsafe PNG chunks when needed (default: off)
 	\\  --report-format   report automatically detected type on stderr
-	\\  --fast            skip LZ77 reparsing; retain tree/token re-encoding
+	\\  --fast            skip LZ77 reparsing and block splitting; retain tree/token
+	\\                    re-encoding
 	\\  --slow            add boundary search, multi-start and 64 extra steps per
 	\\                    starting point; combines with --fast for boundary search
 	\\                    without reparsing
@@ -571,9 +572,9 @@ const HELP =
 	\\  --multi-start / --no-multi-start  also search each block from all literals
 	\\                    and from its best fixed-code parse, keep the smallest
 	\\                    (up to 3x the time; default: off, on with --slow/--god)
-	\\  --split / --no-split  also cut each block where its symbols change and give
-	\\                    the pieces codes of their own, searching each again
-	\\                    (smaller on most inputs made by zlib; default: off)
+	\\  --split / --no-split  cut each block where its symbols change and give the
+	\\                    pieces codes of their own, searching each again
+	\\                    (default: on; off with --fast unless asked for)
 	\\  --cut-worth N     take a cut only when it saves one bit in N of the bits
 	\\                    it sends back to the search (default: 128; 0: any gain)
 	\\  --god             boundary search, multi-start and reparse/feedback continuations

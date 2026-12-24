@@ -16,10 +16,10 @@ unflate image.png notes.gz library.jar
 ```
 
 ```
-notes.gz: 40259 B -> 38697 B (saved 1562 B, gzip)
-library.jar: 63721 B -> 62074 B (saved 1647 B, zip)
+notes.gz: 13332 B -> 12898 B (saved 434 B, gzip)
+library.jar: 63721 B -> 62070 B (saved 1651 B, zip)
 image.png: 1694443 B -> 1494328 B (saved 200115 B, png)
-3 file(s) | 3 optimized (saved 203324 B) | 0 already optimal | 0 skipped | 0 error(s)
+3 file(s) | 3 optimized (saved 202200 B) | 0 already optimal | 0 skipped | 0 error(s)
 ```
 
 Each file is rewritten in place: same inode (hard links see the new content),
@@ -45,9 +45,9 @@ unflate -r site/
 ```
 
 ```
-site/data.gz: 28363 B -> 27272 B (saved 1091 B, gzip)
+site/data.gz: 76247 B -> 72894 B (saved 3353 B, gzip)
 site/img/a.png: 650871 B -> 650528 B (saved 343 B, png)
-2 file(s) | 2 optimized (saved 1434 B) | 0 already optimal | 1 skipped | 0 error(s)
+2 file(s) | 2 optimized (saved 3696 B) | 0 already optimal | 1 skipped | 0 error(s)
 ```
 
 `-r` descends into directories and takes every PNG, gzip and ZIP file it
@@ -61,7 +61,7 @@ unflate < in.gz > out.gz
 ```
 
 ```
-in.gz: 28363 B -> 27272 B (saved 1091 B, gzip) -> out.gz
+in.gz: 76247 B -> 72894 B (saved 3353 B, gzip) -> out.gz
 ```
 
 With `-i`/`-o`, no output file is written when there is nothing to gain. As a
@@ -107,29 +107,33 @@ skipped, and 1 if any file had an error or the command line was wrong.
 
 | Option | What it adds | Size | Time |
 | --- | --- | ---: | ---: |
-| `--fast` | rebuilds the Huffman codes; looks for no new matches | 28,358 B | 0.02 s |
-| (default) | also searches for better matches | 27,272 B | 0.17 s |
-| `--slow` | moves block boundaries, tries more starting points, searches longer | 27,192 B | 4.3 s |
-| `--god` | the same, searching until nothing is left to try or memory runs short | 27,192 B | 105 s |
+| `--fast` | rebuilds the Huffman codes; looks for no new matches | 76,209 B | 0.05 s |
+| (default) | also searches for better matches and splits blocks where the data changes | 72,894 B | 0.42 s |
+| `--slow` | moves block boundaries, tries more starting points, searches longer | 72,785 B | 13 s |
+| `--god` | the same, searching until nothing is left to try or memory runs short | 72,771 B | 134 s |
 
-The figures are for one 300 KB text file compressed with `gzip -6` (28,363 B)
+The figures are for one 272 KB source file compressed with `gzip -6` (76,247 B)
 on a Ryzen 9 5950X. They show the shape, not a promise: the gain and the time
 both depend on the file and on what compressed it. `--god` can take hours on a
-large file and uses more memory the longer it runs (150 MB here).
+large file and uses more memory the longer it runs (175 MB here).
 
 The pieces of `--slow` can be switched on separately: `--boundary-search`,
 `--multi-start`, and `--search-budget N` (64 in `--slow`).
 
-`--split` is a switch of its own, not part of `--slow`, and works with any of
-the rows above. A one-pass compressor such as zlib ends a block when its
-buffer is full, not where the data changes. `--split` looks for those places
-and gives each piece its own Huffman code:
+Splitting blocks is part of every row but `--fast`. A one-pass compressor such
+as zlib ends a block when its buffer is full, not where the data changes;
+unflate looks for those places and gives each piece its own Huffman code. On
+the file above that finds nothing. On a file made of unlike parts it can be
+most of the gain, and it costs time, so `--no-split` turns it off and
+`--fast --split` adds it to the fast search:
 
 | One 33 KB Java class file as it sits in a jar (18,216 B) | Size | Time |
 | --- | ---: | ---: |
-| (default) | 18,123 B | 0.11 s |
-| `--split` | 16,037 B | 0.57 s |
-| `--fast --split` | 16,080 B | 0.11 s |
+| `--fast` | 18,184 B | 0.03 s |
+| `--fast --split` | 16,080 B | 0.12 s |
+| `--no-split` | 18,123 B | 0.11 s |
+| (default) | 16,037 B | 0.59 s |
+| `--slow` | 16,026 B | 8.7 s |
 
 After a compressor that chooses its own block boundaries there is less for it
 to find: the same file from `zopfli --i50` (16,051 B) ends at 16,033 B with or
@@ -145,7 +149,7 @@ zopfli --i15 notes.txt && unflate notes.txt.gz
 
 ```
 photo.png: 1474625 B -> 1473893 B (saved 732 B, png)
-notes.txt.gz: 5707 B -> 5696 B (saved 11 B, gzip)
+notes.txt.gz: 2881 B -> 2876 B (saved 5 B, gzip)
 ```
 
 ## Threads and memory

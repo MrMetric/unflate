@@ -4826,7 +4826,7 @@ const CutPlanner = struct {
 	starts: []const usize,
 	/// The block's bit offset in the output: stored pieces pad from it.
 	offset: u3,
-	/// Whether a piece may be anything (`Options.split`), or only what its
+	/// Whether a piece may be anything (`Options.splits`), or only what its
 	/// proposal said: a stored piece stored, a Huffman piece a Huffman block.
 	free: bool,
 	trials: usize = 0,
@@ -4896,13 +4896,18 @@ const CutPlanner = struct {
 
 	/// Join neighbours while one block for both is no dearer than the two:
 	/// a proposal cuts where estimates say, and many of its cuts do not pay.
-	fn join(self: *CutPlanner, current: *Plan) !void {
+	/// With `always`, join every pair of Huffman neighbours whatever it costs.
+	fn join(self: *CutPlanner, current: *Plan, always: bool) !void {
 		var joined = true;
 		while (joined and current.pieces.len > 1) {
 			joined = false;
 			var b: usize = 0;
 			while (b + 1 < current.pieces.len) {
-				if (self.trials == CUT_TRIALS) return;
+				if (always and (current.pieces[b].stored or current.pieces[b + 1].stored)) {
+					b += 1;
+					continue;
+				}
+				if (self.trials == CUT_TRIALS and !always) return;
 				self.trials += 1;
 				const count = current.pieces.len;
 				const old = .{ current.pieces[b], current.pieces[b + 1], current.parts[b], current.parts[b + 1], current.bits[b], current.bits[b + 1] };
@@ -4918,7 +4923,7 @@ const CutPlanner = struct {
 				// a later last part moved down with its flag.
 				try self.price(&shorter, b);
 				shorter.total = self.total(shorter.parts, shorter.bits);
-				if (shorter.total <= current.total) {
+				if (shorter.total <= current.total or (always and !old[0].stored and !old[1].stored)) {
 					current.* = shorter;
 					joined = true;
 					continue;
@@ -4977,11 +4982,27 @@ const CutPlanner = struct {
 	}
 
 	/// A proposal's exact plan, settled. Null when it came down to one piece.
+	///
+	/// A plan with a stored piece keeps no two Huffman pieces side by side.
+	/// Prices compare codes for the tokens as they are, and tokens beside
+	/// bytes worth storing were parsed under a code fitted mostly to those
+	/// bytes; the search each piece gets will parse them again, and what two
+	/// blocks saved over one before it says little about after (3,000 bytes
+	/// of even text in front of noise ended 118 bits larger as two blocks,
+	/// having priced lower). The follow-up pass sees the piece with its new
+	/// tokens and can cut it then.
 	fn settle(self: *CutPlanner, pieces: []Piece) !?Plan {
 		var made = try self.plan(pieces);
-		if (self.free) try self.join(&made);
+		if (self.free) {
+			for (made.pieces) |piece| {
+				if (!piece.stored) continue;
+				try self.join(&made, true);
+				break;
+			}
+			try self.join(&made, false);
+		}
 		if (made.pieces.len > 1) try self.refine(&made);
-		if (self.free) try self.join(&made);
+		if (self.free) try self.join(&made, false);
 		return if (made.pieces.len > 1) made else null;
 	}
 };
@@ -5003,7 +5024,7 @@ const CUT_WORTH = 128;
 /// smaller. The search answers for one block: a compressible head in front
 /// of noise comes back as one Huffman block whose code serves neither, or
 /// as one stored block. `proposeCuts` guesses Huffman and stored pieces
-/// (with `Options.split`, `proposeSplits` also guesses pieces of any kind);
+/// (with `Options.splits`, `proposeSplits` also guesses pieces of any kind);
 /// `CutPlanner` prices a guess exactly at this offset, with a code for each
 /// Huffman piece, and settles it. Only a total below the whole block's by
 /// enough (`Options.cut_worth`) is written, each Huffman piece searched as a
@@ -5018,7 +5039,7 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 	const view: CutView = .init(block);
 	// Nearly every block: no promising cut on the cheapest path, nothing allocated.
 	const cuts = view.count() >= 2 and CutPaths.find(&view, null).promising(block.body == .stored, options.cut_worth);
-	const splits = options.split and block.body == .huff and block.body.huff.tokens.len >= 2 * SPLIT_MIN;
+	const splits = options.splits() and block.body == .huff and block.body.huff.tokens.len >= 2 * SPLIT_MIN;
 	if (!cuts and !splits) return emitWhole(w, block, prior);
 
 	const raw = switch (block.body) {
@@ -5032,7 +5053,7 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 	const starts = try a.alloc(usize, table.tokens.len + 1);
 	starts[0] = 0;
 	for (table.tokens, starts[1..], starts[0..table.tokens.len]) |token, *next, before| next.* = before + token.decodedLength();
-	var planner: CutPlanner = .{ .a = a, .options = options, .block = block, .raw = raw, .tokens = table.tokens, .starts = starts, .offset = offset, .free = options.split };
+	var planner: CutPlanner = .{ .a = a, .options = options, .block = block, .raw = raw, .tokens = table.tokens, .starts = starts, .offset = offset, .free = options.splits() };
 	// What a plan has to beat: the result as it is, or all of it stored
 	// where one stored block could not hold it.
 	var cost = try blockCost(offset, block);
@@ -5163,6 +5184,8 @@ fn optimizeDeflateFusedConsumed(options: Options, a: std.mem.Allocator, out: *st
 /// may save only bits; reparsing still gets a chance to turn that into bytes.
 fn boundaryPolish(options: Options, out: *std.ArrayList(u8), stream: []const u8) deflasm.ParseError!bool {
 	var polish_options = options;
+	// The cheap stages keep the caller's choice, which may follow `reparse`.
+	polish_options.split = options.splits();
 	polish_options.reparse = false;
 	var current = stream;
 	while (true) {
@@ -6571,8 +6594,11 @@ pub const Options = struct {
 	multi_start: bool = false,
 	boundary_search: bool = false,
 	/// Also propose cutting each result into blocks of any kind at the
-	/// positions `proposeSplits` estimates (`emitBlock`).
-	split: bool = false,
+	/// positions `proposeSplits` estimates (`emitBlock`). Unset, it follows
+	/// `reparse`: without reparsing, five corpus outputs end a byte larger
+	/// with it than without (two cut plans for one block can end a few bits
+	/// apart), so there it has to be asked for. Read it through `splits`.
+	split: ?bool = null,
 	/// `emitBlock` takes a cut that saves at least one bit in this many of
 	/// the bits it sends back to the block search; 0 takes any strict gain.
 	cut_worth: u32 = CUT_WORTH,
@@ -6595,6 +6621,10 @@ pub const Options = struct {
 	/// other seven offsets and panic unless every result is identical.
 	/// Multiplies the work by up to eight; outputs are unchanged.
 	check_offset_free: bool = false,
+
+	pub fn splits(options: Options) bool {
+		return options.split orelse options.reparse;
+	}
 
 	pub fn encoder(options: Options) encoding.Builder {
 		std.debug.assert(options.min_dist_codes <= 2);
@@ -7118,7 +7148,7 @@ test "split proposals cut where the symbols change and nowhere in even data" {
 			for (quarters, 0..) |*piece, i| piece.* = .{ .stored = false, .first = i * 1500, .end = (i + 1) * 1500, .from = i * 1500, .to = (i + 1) * 1500 };
 			try std.testing.expect(try planner.settle(quarters) == null);
 			var made = try planner.plan(quarters);
-			try planner.join(&made);
+			try planner.join(&made, false);
 			try std.testing.expectEqual(1, made.pieces.len);
 			try std.testing.expectEqual(6000, made.pieces[0].end);
 			try std.testing.expect(made.parts[0].is_last);
@@ -7169,8 +7199,10 @@ test "Options.split writes pieces with codes of their own" {
 		try std.testing.expect(inflateEql(whole, output));
 		try std.testing.expect(output.len <= want.len + 4);
 		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
-		// Without the option only the noise is cut off: the three texts stay
-		// one block, which is larger.
+		// Unset, the option follows `reparse`.
+		try std.testing.expectEqual(discover, (Options{ .reparse = discover }).splits());
+		// Without it only the noise is cut off: the three texts stay one
+		// block, which is larger.
 		var plain = options;
 		plain.split = false;
 		const unsplit = try optimizeDeflateBytes(plain, a, whole);
