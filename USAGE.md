@@ -87,9 +87,11 @@ Raw DEFLATE has no signature, so it must be named: `unflate --format deflate
 stream.bin`. `--format` also accepts `gzip`, `png` and `zip` to insist on one
 format; `--report-format` prints what was detected.
 
-A file in another format is skipped and is not an error. A damaged file is an
-error: it is reported, left untouched, and the other files are still
-processed.
+A file argument in another format is skipped and is not an error; as standard
+input or `-i` it is one. A damaged file, or one whose structure unflate does
+not know well enough to rewrite (a PNG with an unknown critical chunk, a ZIP
+with its directory in front of its entries), is an error: it is reported, left
+untouched, and the other files are still processed.
 
 ```sh
 unflate broken.gz image.png
@@ -159,7 +161,7 @@ on different files, and spare ones help with the blocks of a file in progress.
 The output is the same for every `-j`:
 
 ```sh
-unflate -j1 image.png    # 14.2 s
+unflate -j1 image.png    # 14.6 s
 unflate -j8 image.png    #  2.2 s, identical file
 ```
 
@@ -175,8 +177,8 @@ the limit.
 - `--allow-growth` writes the result even when it is not smaller in bytes
   (a stream can shrink by a few bits without the file losing a byte).
 - `--discard-unsafe-chunks` lets a PNG rewrite drop unknown ancillary chunks
-  that are marked unsafe to copy. Without it the image data of such a file is
-  not rewritten.
+  that are marked unsafe to copy. Without it, a file whose image data would
+  change is reported as an error and left untouched.
 - `--` ends the options, for files whose names start with a dash. Options
   that take a value also accept `--name=value`, `-jN`, `-iIN` and `-oOUT`.
 - `--version` prints the build's commit; `--help` lists every option,
