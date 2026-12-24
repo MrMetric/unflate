@@ -5048,72 +5048,125 @@ fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocat
 	// where one stored block could not hold it.
 	var cost = try blockCost(offset, block);
 	if (block.body == .huff and raw.len > StoredRun.LIMIT) cost = @min(cost, storedRegionCost(raw.len, offset));
-	var best: ?CutPlanner.Plan = null;
+	// The stored cuts as proposed, and where blocks are split the same with
+	// every piece free to be any kind of block.
+	var stored_cuts: [2]?CutPlanner.Plan = .{ null, null };
 	if (cuts) {
-		for (table.prices, 0..) |*price, i| price.* = @intCast(view.price(i));
 		const entered = try a.alloc(u8, table.tokens.len);
-		for (0..CUT_ROUNDS) |_| {
-			const pieces = (try proposeCuts(a, &table, entered)) orelse break;
-			const plan = try planner.plan(try a.dupe(Piece, pieces));
-			if (best) |known| {
-				if (plan.total >= known.total) break;
+		for (&stored_cuts, [_]bool{ false, true }) |*kept, free| {
+			if (free and !splits) break;
+			planner.free = free;
+			planner.trials = 0;
+			for (table.prices, 0..) |*price, i| price.* = @intCast(view.price(i));
+			var best: ?CutPlanner.Plan = null;
+			for (0..CUT_ROUNDS) |_| {
+				const pieces = (try proposeCuts(a, &table, entered)) orelse break;
+				const plan = try planner.plan(try a.dupe(Piece, pieces));
+				if (best) |known| {
+					if (plan.total >= known.total) break;
+				}
+				best = plan;
+				// Go on only with a plan that could still be taken.
+				const saved = cost - plan.total + CUT_HOPE;
+				if (saved <= 0 or (options.cut_worth != 0 and saved * options.cut_worth < CutPlanner.searched(plan))) {
+					best = null;
+					break;
+				}
+				for (plan.pieces, plan.parts) |piece, part| {
+					if (part.body != .huff) continue;
+					const tokens = table.tokens[piece.first..piece.end];
+					const prices = try TokenPrices.init(part.body.huff);
+					const counts: SymbolCounts = .of(tokens);
+					for (tokens, table.prices[piece.first..piece.end]) |token, *price| price.* = @intCast(prices.bits(token) * CUT_UNIT + counts.declare(token));
+				}
 			}
-			best = plan;
-			// Go on only with a plan that could still be taken.
-			const saved = cost - plan.total + CUT_HOPE;
-			if (saved <= 0 or (options.cut_worth != 0 and saved * options.cut_worth < CutPlanner.searched(plan))) {
-				best = null;
-				break;
-			}
-			for (plan.pieces, plan.parts) |piece, part| {
-				if (part.body != .huff) continue;
-				const tokens = table.tokens[piece.first..piece.end];
-				const prices = try TokenPrices.init(part.body.huff);
-				const counts: SymbolCounts = .of(tokens);
-				for (tokens, table.prices[piece.first..piece.end]) |token, *price| price.* = @intCast(prices.bits(token) * CUT_UNIT + counts.declare(token));
-			}
+			if (best) |*plan| kept.* = try planner.settle(plan.pieces);
 		}
-		if (best) |*plan| best = try planner.settle(plan.pieces);
 	}
-	// A split plan replaces a stored-cut plan only by the rate any cut has
-	// to earn, counted on the difference. The stored-cut plan is what the
-	// block gets without splitting; a split plan that prices a little lower
-	// can end higher once its pieces are searched (3,000 bytes of even text
-	// in front of noise: 118 bits higher as two blocks; four corpus icons:
-	// 9 bits), so a small edge before the search is no reason to leave it.
+	// Where blocks are split there can be three plans: the stored cuts as
+	// proposed (what the block gets without splitting), the same cuts with
+	// each piece free to be any kind of block (a few stored bytes are often
+	// cheaper as a fixed block between two codes), and the split proposal.
+	// Their prices do not decide between them: pieces are priced before
+	// they are searched, tokens beside bytes worth storing were parsed
+	// under a code fitted mostly to those bytes, and a plan that prices a
+	// little lower can end higher (3,000 bytes of even text in front of
+	// noise: 118 bits as two blocks; corpus icons a few bits either way).
+	// Every plan that could be taken is searched and the smallest written;
+	// the earlier one keeps a tie.
+	var split: ?CutPlanner.Plan = null;
 	if (splits) {
 		if (try proposeSplits(a, table.tokens, starts)) |pieces| {
 			planner.free = true;
 			planner.trials = 0;
-			if (try planner.settle(pieces)) |plan| {
-				const edge = if (best) |known| known.total - plan.total else 1;
-				if (edge > 0 and (best == null or options.cut_worth == 0 or edge * options.cut_worth >= CutPlanner.searched(plan))) best = plan;
-			}
+			split = try planner.settle(pieces);
 		}
 	}
-	const plan = best orelse return emitWhole(w, block, prior);
-	if (plan.total >= cost) return emitWhole(w, block, prior);
-	if (options.cut_worth != 0 and (cost - plan.total) * options.cut_worth < CutPlanner.searched(plan)) return emitWhole(w, block, prior);
+	var plans: [3]CutPlanner.Plan = undefined;
+	var count: usize = 0;
+	candidates: for ([_]?CutPlanner.Plan{ stored_cuts[0], stored_cuts[1], split }) |candidate| {
+		const plan = candidate orelse continue;
+		if (plan.total >= cost) continue;
+		if (options.cut_worth != 0 and (cost - plan.total) * options.cut_worth < CutPlanner.searched(plan)) continue;
+		// The same pieces as the same kinds of block need one search.
+		same: for (plans[0..count]) |taken| {
+			if (taken.pieces.len != plan.pieces.len) continue;
+			for (taken.pieces, plan.pieces, taken.parts, plan.parts) |x, y, p, q| {
+				if (x.first != y.first or x.end != y.end or (p.body == .stored) != (q.body == .stored)) continue :same;
+				if (p.body == .huff and (p.body.huff.is_fixed != q.body.huff.is_fixed or !(p.body.huff.is_fixed or sameCodebooks(p.body.huff, q.body.huff)))) continue :same;
+			}
+			continue :candidates;
+		}
+		plans[count] = plan;
+		count += 1;
+	}
+	if (count == 0) return emitWhole(w, block, prior);
+
+	// Search each plan's Huffman pieces at the offsets they will have.
+	const Searched = struct { blocks: []Block, histories: [][]const u8, total: i64 };
+	var chosen: Searched = undefined;
+	var chosen_plan: CutPlanner.Plan = undefined;
+	for (plans[0..count], 0..) |plan, index| {
+		var found: Searched = .{ .blocks = try a.alloc(Block, plan.pieces.len), .histories = try a.alloc([]const u8, plan.pieces.len), .total = 0 };
+		for (plan.pieces, plan.parts, found.blocks, found.histories) |piece, part, *result, *history| {
+			const at: u3 = @intCast((offset + found.total) & 7);
+			if (part.body == .stored) {
+				result.* = part;
+				history.* = &.{};
+				found.total += storedRegionCost(piece.to - piece.from, at);
+				continue;
+			}
+			history.* = try windowAfter(a, prior, raw[0..piece.from]);
+			result.* = (try optimizeBlock(options, a, sub, states, part, history.*, at)).block;
+			var bits = try blockCost(at, result.*);
+			// `emitWhole` stores a longer Huffman piece where that is cheaper.
+			if (result.body == .huff and piece.to - piece.from > StoredRun.LIMIT) bits = @min(bits, storedRegionCost(piece.to - piece.from, at));
+			found.total += bits;
+		}
+		// A search returns no more bits than it was given, and a shorter
+		// block moves the next stored block's padding by less than it saved.
+		std.debug.assert(found.total <= plan.total);
+		if (index == 0 or found.total < chosen.total) {
+			chosen = found;
+			chosen_plan = plan;
+		}
+	}
 
 	var last_header = start;
-	for (plan.pieces, plan.parts) |piece, part| {
-		if (part.body == .stored) {
+	for (chosen_plan.pieces, chosen.blocks, chosen.histories) |piece, result, history| {
+		if (result.body == .stored and piece.to - piece.from == result.body.stored.len and history.len == 0) {
 			var pos = piece.from;
 			while (pos < piece.to) {
 				const end = @min(piece.to, pos + StoredRun.LIMIT);
 				last_header = w.out.items.len * 8 + w.cnt;
-				try deflasm.assembleBlock(w, .{ .is_last = part.is_last and end == piece.to, .body = .{ .stored = raw[pos..end] } });
+				try deflasm.assembleBlock(w, .{ .is_last = result.is_last and end == piece.to, .body = .{ .stored = raw[pos..end] } });
 				pos = end;
 			}
 			continue;
 		}
-		const history = try windowAfter(a, prior, raw[0..piece.from]);
-		const found = try optimizeBlock(options, a, sub, states, part, history, @intCast((w.out.items.len * 8 + w.cnt) & 7));
-		last_header = (try emitWhole(w, found.block, history)).last_header;
+		last_header = (try emitWhole(w, result, history)).last_header;
 	}
-	// A search returns no more bits than it was given, and a shorter block
-	// moves the next stored block's padding by less than it saved.
-	std.debug.assert(w.out.items.len * 8 + w.cnt - start <= plan.total);
+	std.debug.assert(w.out.items.len * 8 + w.cnt - start == chosen.total);
 	return .{ .split = true, .last_header = last_header };
 }
 
