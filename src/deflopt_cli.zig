@@ -42,9 +42,11 @@ fn writeAllFd(fd: i32, bytes: []const u8) !void {
 	}
 }
 
-/// Format status text into a fixed buffer, truncating at 4 KiB.
+/// Format status text into a fixed buffer, truncating at 4 KiB. Fixed text
+/// goes through `writeAllFd`, which has no limit.
 fn fdPrint(fd: i32, comptime fmt: []const u8, args: anytype) void {
 	var buf: [4096]u8 = undefined;
+	comptime std.debug.assert(fmt.len <= buf.len);
 	const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
 	writeAllFd(fd, s) catch {};
 }
@@ -725,7 +727,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			fdPrint(1, "{s}", .{@import("deflversion.zig").text});
 			return;
 		} else if (args.flag("-h") or args.flag("--help")) {
-			// Not fdPrint: the text is longer than its buffer.
 			writeAllFd(1, HELP) catch {};
 			return;
 		} else if (option(&args, "--input", "-i")) |value| {
@@ -759,7 +760,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 	if (files.items.len == 0) {
 		if (isatty(0)) {
-			fdPrint(1, HELP, .{});
+			writeAllFd(1, HELP) catch {};
 			std.process.exit(1);
 		}
 		startGovernor(memory_limit, threads);
