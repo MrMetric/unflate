@@ -100,7 +100,7 @@ Files are recognized by their content, not their name.
 | --- | --- | --- |
 | PNG, APNG | image data, and compressed text and colour-profile chunks | pixels and metadata; consecutive image-data chunks are merged, and Apple's `iDOT` decoding hint, which a rewrite invalidates, is dropped |
 | gzip | each member's stream | headers (name, time, comment) and trailers, byte for byte |
-| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata, and any bytes after an entry's stream; entries stored another way are copied as they are |
+| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata, and any bytes after an entry's stream; entries stored another way are copied as they are. `--zip-store` also changes how an entry is stored, see [Other options](#other-options) |
 | raw DEFLATE | the stream | any bytes after it |
 
 Three kinds of file are passed through unchanged because rewriting would
@@ -200,6 +200,13 @@ the limit.
   (1.2.2 and later) reads but the ZIP unpacker in Windows Explorer can reject.
 - `--allow-growth` writes the result even when it is not smaller in bytes
   (a stream can shrink by a few bits without the file losing a byte).
+- `--zip-store` stores a ZIP entry without compression when that is smaller
+  than its best compressed form: a file that does not compress (5 bytes saved
+  per 64 KiB) or an empty one (2 bytes), and 12 to 16 bytes more where the
+  archive keeps the entry's sizes behind its data. Names, dates and attributes stay as they are.
+  It is off by default; `--no-zip-store` says so explicitly. Optimize an APK
+  before running `zipalign` on it, not after: a newly stored entry is
+  not aligned to 4 bytes, which `zipalign -c` reports.
 - `--discard-unsafe-chunks` lets a PNG rewrite drop unknown ancillary chunks
   that are marked unsafe to copy. Without it, a file whose image data would
   change is reported as an error and left untouched.

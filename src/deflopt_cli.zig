@@ -691,6 +691,8 @@ const HELP =
 	\\  --format TYPE     auto (default), deflate, gzip, png or zip
 	\\  --allow-growth    write results even without byte savings (default: off)
 	\\  --discard-unsafe-chunks  omit unknown unsafe PNG chunks when needed (default: off)
+	\\  --zip-store / --no-zip-store  store a ZIP entry without compression when that
+	\\                    is smaller than its best DEFLATE stream (default: off)
 	\\  --report-format   report automatically detected type on stderr
 	\\  --fast            skip LZ77 reparsing and block splitting; retain tree/token
 	\\                    re-encoding
@@ -784,6 +786,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			options.allow_growth = true;
 		} else if (args.flag("--discard-unsafe-chunks")) {
 			options.discard_unsafe_chunks = true;
+		} else if (args.flag("--zip-store")) {
+			options.zip_store = true;
+		} else if (args.flag("--no-zip-store")) {
+			options.zip_store = false;
 		} else if (args.flag("--report-format")) {
 			report_format = true;
 		} else if (option(&args, "--format", "")) |value| {

@@ -10,6 +10,8 @@ pub const Options = struct {
 	stream: deflate.Options = .{},
 	allow_growth: bool = false,
 	discard_unsafe_chunks: bool = false,
+	/// ZIP: store entries whose content is smaller than their best stream.
+	zip_store: bool = zip.STORE_BY_DEFAULT,
 };
 
 pub fn sniff(data: []const u8) ?Format {
@@ -32,7 +34,8 @@ pub fn optimize(a: std.mem.Allocator, format: Format, in: []const u8, options: O
 		.gzip => try gzip.optimize(a, in, options.stream, options.allow_growth),
 		.png => try png.optimize(a, in, .{ .stream = options.stream,
 			.allow_growth = options.allow_growth, .discard_unsafe_chunks = options.discard_unsafe_chunks }),
-		.zip => try zip.optimize(a, in, options.stream, options.allow_growth),
+		.zip => try zip.optimize(a, in, .{ .stream = options.stream,
+			.allow_growth = options.allow_growth, .store = options.zip_store }),
 		.deflate => blk: {
 			var out: std.ArrayList(u8) = .empty;
 			const result = try deflate.optimize(a, &out, in, options.stream, .none);
