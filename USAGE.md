@@ -30,6 +30,9 @@ or power loss. That copy is then your original: keep it until you have checked
 the file. unflate will not overwrite it, and refuses the file with
 `ERROR EXIST` while it is there.
 
+A file that something else changes while unflate is working on it is reported
+as an error and left as it is.
+
 Running the same command again changes nothing:
 
 ```
@@ -51,7 +54,8 @@ site/img/a.png: 650871 B -> 650528 B (saved 343 B, png)
 ```
 
 `-r` descends into directories and takes every PNG, gzip and ZIP file it
-finds. Other files are counted as skipped.
+finds. Other files are counted as skipped; a directory or file it cannot read
+is reported as an error, and the rest is still processed.
 
 ## Write to another file, or use it as a filter
 
@@ -64,7 +68,9 @@ unflate < in.gz > out.gz
 in.gz: 76247 B -> 72894 B (saved 3353 B, gzip) -> out.gz
 ```
 
-With `-i`/`-o`, no output file is written when there is nothing to gain. As a
+The output must be a different file from the input; to rewrite a file in place,
+name it alone: `unflate in.gz`. With `-i`/`-o`, no output file is written when
+there is nothing to gain. As a
 filter, the input is passed through unchanged in that case, so the output is
 always a valid file.
 
@@ -76,7 +82,7 @@ Files are recognized by their content, not their name.
 | --- | --- | --- |
 | PNG, APNG | image data, and compressed text and colour-profile chunks | pixels and metadata; consecutive image-data chunks are merged, and Apple's `iDOT` decoding hint, which a rewrite invalidates, is dropped |
 | gzip | each member's stream | headers (name, time, comment) and trailers, byte for byte |
-| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata; entries stored another way are copied as they are |
+| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata, and any bytes after an entry's stream; entries stored another way are copied as they are |
 | raw DEFLATE | the stream | any bytes after it |
 
 Three kinds of file are passed through unchanged because rewriting would

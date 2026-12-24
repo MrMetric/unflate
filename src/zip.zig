@@ -128,6 +128,10 @@ fn passthroughArchive(data: []const u8, eocd: []const u8) ZipArchive {
 	return .{ .prefix = &.{}, .entries = &.{}, .physical_order = &.{}, .eocd = eocd, .prefix_bias = 0, .passthrough = true, .raw = data };
 }
 
+/// Flags the local header and the directory must agree on: what the bytes
+/// behind the header are, and whether a descriptor follows them.
+const LAYOUT_FLAGS = ZIP_FLAG_ENCRYPTED | ZIP_FLAG_DATA_DESC;
+
 /// Walk a ZIP container via its central directory. error.Malformed on multi-disk
 /// archives. Bytes after the comment remain opaque. Zip64 / APK-signing-block containers are
 /// DETECTED and returned with passthrough=true (whole-file byte-exact emission).
@@ -207,10 +211,15 @@ pub fn parseZipMembers(alloc: std.mem.Allocator, data: []const u8) ParseError!Zi
 		const lfh = data[lh_pos .. lh_pos + lfh_len];
 		if (zipExtraHasZip64(lfh[30 + ln .. 30 + ln + lm]))
 			return passthroughArchive(data, eocd);
-		// Mismatched local-header and central-directory CRC/size fields are
-		// a hard error, never silently normalized. With a data descriptor the
-		// LFH fields must be all-zero (APPNOTE 4.4.4) or an exact mirror of the
-		// CD values (attested writer pattern).
+		// Mismatched local-header and central-directory fields are a hard
+		// error, never silently normalized: a descriptor that only the local
+		// header announces would keep its old compressed size.
+		const lfh_flags = rdint_le(u16, data, lh_pos + 6);
+		if ((lfh_flags ^ e.gp_flag) & LAYOUT_FLAGS != 0 or
+			rdint_le(u16, data, lh_pos + 8) != e.method) return error.Malformed;
+		// With a data descriptor the local CRC and sizes must be all-zero
+		// (APPNOTE 4.4.4) or an exact mirror of the CD values (attested writer
+		// pattern).
 		const lfh_crc    = rdint_le(u32, data, lh_pos + 14);
 		const lfh_comp   = rdint_le(u32, data, lh_pos + 18);
 		const lfh_uncomp = rdint_le(u32, data, lh_pos + 22);
@@ -428,16 +437,19 @@ fn optimizeEntry(context: *anyopaque, i: usize) void {
 	const working = std.heap.smp_allocator;
 	var out: std.ArrayList(u8) = .empty;
 	defer out.deinit(working);
-	out.ensureTotalCapacity(working, e.data.len) catch return;
+	out.ensureTotalCapacity(working, e.data.len) catch return job.fail(i, error.OutOfMemory);
 	const result = deflate.optimize(working, &out, e.data, options, .crc32) catch |err| switch (err) {
-		error.VerificationFailed => return job.fail(i, error.VerificationFailed),
-		else => return,
+		error.Malformed => return,
+		error.VerificationFailed, error.OutOfMemory => |failure| return job.fail(i, failure),
 	};
 	if (builtin.is_test) {
 		if (i == test_failing_unit.load(.monotonic)) return job.fail(i, error.VerificationFailed);
 	}
 	// Invalid payloads remain opaque; directory consistency is independent.
 	if (result.checksum != e.crc32 or result.decoded_size != e.uncomp_size) return;
+	// Bytes of the entry behind its stream mean nothing to an inflater, but
+	// they are the file's own: they stay behind the new stream.
+	out.appendSlice(working, e.data[result.consumed..]) catch return job.fail(i, error.OutOfMemory);
 	if (!job.allow_growth and out.items.len >= e.data.len) return;
 	unit.outcome = .{ .adopted = job.keep(out.items) catch return job.fail(i, error.OutOfMemory) };
 }
@@ -643,6 +655,8 @@ test "ZIP: a failed verification is returned with any pool" {
 	}
 }
 
+/// Entries are measured as `optimize` reads them: the first stream counts and
+/// bytes behind it do not, and an entry without a readable stream is opaque.
 pub fn count(data: []const u8) !measure.Statistics {
 	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer arena.deinit();
@@ -657,7 +671,7 @@ pub fn count(data: []const u8) !measure.Statistics {
 			total.opaque_streams += 1;
 			continue;
 		}
-		total.add(try measure.count(entry.data));
+		total.add(measure.scan(entry.data) catch .{ .opaque_streams = 1 });
 	}
 	return total;
 }

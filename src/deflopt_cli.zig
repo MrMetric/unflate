@@ -1,6 +1,7 @@
 //! Linux CLI for raw DEFLATE, gzip, PNG and ZIP optimization.
 //!
-//! FILE arguments are rewritten in place with a durable sibling backup.
+//! FILE arguments are rewritten in place with a durable sibling backup, and
+//! only if they are still the files that were read.
 //! -r walks directories and selects files by signature. -i/-o selects pair
 //! mode; without files, stdin and stdout carry a binary stream.
 //!
@@ -42,19 +43,36 @@ fn writeAllFd(fd: i32, bytes: []const u8) !void {
 	}
 }
 
-/// Format status text into a fixed buffer, truncating at 4 KiB. Fixed text
-/// goes through `writeAllFd`, which has no limit.
+/// Print status text in one write, so lines of several threads do not mix.
+/// Text beyond the buffer (it can name a path) is formatted on the heap; only
+/// without memory for that is it cut, and it still ends its line.
 fn fdPrint(fd: i32, comptime fmt: []const u8, args: anytype) void {
+	const cut = "...\n";
 	var buf: [4096]u8 = undefined;
-	comptime std.debug.assert(fmt.len <= buf.len);
-	const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
-	writeAllFd(fd, s) catch {};
+	var w: std.Io.Writer = .fixed(buf[0 .. buf.len - cut.len]);
+	if (w.print(fmt, args)) |_| {
+		return writeAllFd(fd, w.buffered()) catch {};
+	} else |_| {}
+	const alloc = std.heap.page_allocator;
+	if (std.fmt.allocPrint(alloc, fmt, args)) |whole| {
+		defer alloc.free(whole);
+		writeAllFd(fd, whole) catch {};
+	} else |_| {
+		const end = w.buffered().len;
+		@memcpy(buf[end..][0..cut.len], cut);
+		writeAllFd(fd, buf[0 .. end + cut.len]) catch {};
+	}
 }
 
-fn readWholeFile(alloc: std.mem.Allocator, pz: [*:0]const u8) ![]u8 {
+/// A file's bytes and its state from before they were read.
+const Contents = struct { data: []u8, stx: linux.Statx };
+
+fn readWholeFile(alloc: std.mem.Allocator, pz: [*:0]const u8) !Contents {
 	const fd = try sysOpen(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 	defer _ = linux.close(fd);
-	return readAllFd(alloc, fd);
+	// Before the read, which bumps atime; a write during it then shows as a change.
+	const stx = try statxFd(fd);
+	return .{ .data = try readAllFd(alloc, fd), .stx = stx };
 }
 
 fn readAllFd(alloc: std.mem.Allocator, fd: i32) ![]u8 {
@@ -69,8 +87,16 @@ fn readAllFd(alloc: std.mem.Allocator, fd: i32) ![]u8 {
 }
 
 fn statxAt(pz: [*:0]const u8) !linux.Statx {
+	return statx(AT_FDCWD, pz, 0);
+}
+
+fn statxFd(fd: i32) !linux.Statx {
+	return statx(fd, "", linux.AT.EMPTY_PATH);
+}
+
+fn statx(dir: i32, pz: [*:0]const u8, flags: u32) !linux.Statx {
 	var stx: linux.Statx = undefined;
-	_ = try sysErr(linux.statx(AT_FDCWD, pz, 0, .{
+	_ = try sysErr(linux.statx(dir, pz, flags, .{
 		.TYPE = true,
 		.MODE = true,
 		.UID = true,
@@ -78,9 +104,22 @@ fn statxAt(pz: [*:0]const u8) !linux.Statx {
 		.SIZE = true,
 		.ATIME = true,
 		.MTIME = true,
+		.CTIME = true,
 		.INO = true,
 	}, &stx));
 	return stx;
+}
+
+fn sameFile(a: linux.Statx, b: linux.Statx) bool {
+	return a.dev_major == b.dev_major and a.dev_minor == b.dev_minor and a.ino == b.ino;
+}
+
+/// Refuse a file that is not the one `was` describes or has changed since.
+/// The change time covers writes that keep the size and set mtime back.
+fn expectUnchanged(was: linux.Statx, now: linux.Statx) error{FileChanged}!void {
+	const same = sameFile(was, now) and was.size == now.size and
+		std.meta.eql(was.mtime, now.mtime) and std.meta.eql(was.ctime, now.ctime);
+	if (!same) return error.FileChanged;
 }
 
 fn pathZ(alloc: std.mem.Allocator, path: []const u8) ![:0]const u8 {
@@ -137,7 +176,11 @@ fn holdHelpers() bool {
 /// `threads`: those that can be searching at once, which share the exemption.
 fn startGovernor(limit: memory.Limit, threads: usize) void {
 	governor = memory.Governor.init(limit, threads);
-	if (governor) |*running| options.stream.memory_pressure = &running.signal;
+	if (governor) |*running| {
+		options.stream.memory_pressure = &running.signal;
+	} else if (limit == .bytes) {
+		fdPrint(2, "warning: --memory has no effect: the system does not report its available memory\n", .{});
+	}
 }
 
 /// Say when searches were cut short: the output is valid and no larger than
@@ -153,8 +196,9 @@ fn finish(code: u8) noreturn {
 	std.process.exit(code);
 }
 
-fn optimizeError(e: anyerror) []const u8 {
+fn errorText(e: anyerror) []const u8 {
 	return switch (e) {
+		error.FileChanged => "changed while being optimized; left as it is",
 		error.UnsafePngChunk => "UnsafePngChunk: rewriting IDAT requires --discard-unsafe-chunks (removes metadata)",
 		error.UnknownCriticalPngChunk => "UnknownCriticalPngChunk: cannot safely interpret this PNG",
 		else => @errorName(e),
@@ -200,7 +244,10 @@ fn copyXattrs(alloc: std.mem.Allocator, source: i32, backup: i32) !void {
 
 /// Rewrite the existing inode, preserving its identity. Exclusively create
 /// and fsync a sibling backup with copied metadata before truncation.
-/// Remove new backups if preparation or the truncating open fails; retain recovery data
+/// `stx` is the file's state when `original` was read: a file that differs
+/// from it holds someone's later write and is refused, before the backup is
+/// made and again on the descriptor about to be truncated.
+/// Remove new backups if anything up to the truncation fails; retain recovery data
 /// if rewriting and in-process repair both fail. An existing backup always
 /// refuses the operation. The rewritten inode itself is not fsynced.
 fn writeInplace(alloc: std.mem.Allocator, path: []const u8, data: []const u8, original: []const u8, stx: linux.Statx) !void {
@@ -210,6 +257,7 @@ fn writeInplace(alloc: std.mem.Allocator, path: []const u8, data: []const u8, or
 		.{ .sec = stx.atime.sec, .nsec = stx.atime.nsec },
 		.{ .sec = stx.mtime.sec, .nsec = stx.mtime.nsec },
 	};
+	try expectUnchanged(stx, try statxAt(pz));
 	var backup_created = false;
 	var rewrite_started = false;
 	errdefer if (backup_created and !rewrite_started) {
@@ -222,8 +270,7 @@ fn writeInplace(alloc: std.mem.Allocator, path: []const u8, data: []const u8, or
 		// A restrictive umask/default ACL must not prevent metadata copying.
 		_ = try sysErr(linux.fchmod(bfd, 0o600));
 		try writeAllFd(bfd, original);
-		var bst: linux.Statx = undefined;
-		_ = try sysErr(linux.statx(bfd, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true }, &bst));
+		const bst = try statxFd(bfd);
 		if (bst.uid != stx.uid or bst.gid != stx.gid)
 			_ = try sysErr(linux.fchown(bfd, stx.uid, stx.gid));
 		const source = try sysOpen(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -240,25 +287,30 @@ fn writeInplace(alloc: std.mem.Allocator, path: []const u8, data: []const u8, or
 		defer _ = linux.close(dfd);
 		_ = try sysErr(linux.fsync(dfd));
 	}
-	inplace: {
-		const fd = try sysOpen(pz, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0);
-		rewrite_started = true; // Truncation succeeded; failures now require repair.
-		defer _ = linux.close(fd);
-		writeAllFd(fd, data) catch break :inplace;
-		_ = linux.utimensat(AT_FDCWD, pz, &times, 0);
+	const fd = try sysOpen(pz, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+	defer _ = linux.close(fd);
+	try expectUnchanged(stx, try statxFd(fd));
+	try truncate(fd);
+	rewrite_started = true; // Failures now require repair.
+	if (writeAllFd(fd, data)) |_| {
+		_ = linux.futimens(fd, &times);
 		_ = linux.unlinkat(AT_FDCWD, bakz, 0);
 		return;
-	}
+	} else |_| {}
 	// Write failed (ENOSPC/EIO/...): repair in place from the bytes we hold.
-	repair: {
-		const fd = sysOpen(pz, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0) catch break :repair;
-		defer _ = linux.close(fd);
-		writeAllFd(fd, original) catch break :repair;
-		_ = linux.unlinkat(AT_FDCWD, bakz, 0); // repaired; backup served its purpose
-		return error.WriteFailed;
-	}
-	// Repair failed too: KEEP the backup, report the failure.
+	// If that fails too, KEEP the backup.
+	truncate(fd) catch return error.WriteFailed;
+	writeAllFd(fd, original) catch return error.WriteFailed;
+	_ = linux.futimens(fd, &times);
+	_ = linux.unlinkat(AT_FDCWD, bakz, 0); // repaired; backup served its purpose
 	return error.WriteFailed;
+}
+
+/// Empty the file and write from its start. The seek comes first: if either
+/// call fails, the file still holds everything it held.
+fn truncate(fd: i32) !void {
+	_ = try sysErr(linux.lseek(fd, 0, linux.SEEK.SET));
+	_ = try sysErr(linux.ftruncate(fd, 0));
 }
 
 // ── per-file processing ─────────────────────────────────────────────────────
@@ -274,19 +326,17 @@ const Result = struct {
 
 fn processOne(alloc: std.mem.Allocator, path: []const u8) Result {
 	const pz = pathZ(alloc, path) catch return .{ .status = .err, .msg = "OutOfMemory" };
-	// Snapshot times before the read bumps atime.
-	const stx = statxAt(pz) catch |e|
+	const input = readWholeFile(alloc, pz) catch |e|
 		return .{ .status = .err, .msg = @errorName(e) };
-	const data = readWholeFile(alloc, pz) catch |e|
-		return .{ .status = .err, .msg = @errorName(e) };
+	const data = input.data;
 	const kind = selectFormat(data) orelse
 		return .{ .status = .skip, .insize = data.len, .outsize = data.len, .msg = "not PNG/gzip/zip" };
 	const out = optimizeBytes(alloc, kind, data, path) catch |e|
-		return .{ .status = .err, .msg = optimizeError(e) };
+		return .{ .status = .err, .msg = errorText(e) };
 	if (!options.allow_growth and out.len >= data.len)
 		return .{ .status = .nogain, .insize = data.len, .outsize = data.len, .msg = @tagName(kind) };
-	writeInplace(alloc, path, out, data, stx) catch |e|
-		return .{ .status = .err, .msg = @errorName(e) };
+	writeInplace(alloc, path, out, data, input.stx) catch |e|
+		return .{ .status = .err, .msg = errorText(e) };
 	return .{ .status = .opt, .insize = data.len, .outsize = out.len, .msg = @tagName(kind) };
 }
 
@@ -306,19 +356,34 @@ const DT_DIR = 4;
 const DT_REG = 8;
 const DT_LNK = 10;
 
+const ERROR_LINE = "{s}: ERROR  {s}\n";
+
+/// Report a path the walk could not examine, and count it.
+fn unreadable(count: *usize, path: []const u8, e: anyerror) void {
+	fdPrint(1, ERROR_LINE, .{ path, @errorName(e) });
+	count.* += 1;
+}
+
 /// Walk with one open directory descriptor. Follow symlinks to regular
-/// files, but do not descend into symlinked directories.
-fn walkDir(alloc: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList([]const u8)) !void {
+/// files, but do not descend into symlinked directories. What cannot be read
+/// is reported and counted in `unread`, and the walk goes on.
+fn walkDir(alloc: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList([]const u8), unread: *usize) !void {
 	var pending: std.ArrayList([]const u8) = .empty;
 	defer pending.deinit(alloc);
 	try pending.append(alloc, dir_path);
 	var buf: [16384]u8 = undefined;
 	while (pending.pop()) |dir| {
 		const dz = try pathZ(alloc, dir);
-		const fd = sysOpen(dz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0) catch continue;
+		const fd = sysOpen(dz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0) catch |e| {
+			unreadable(unread, dir, e);
+			continue;
+		};
 		defer _ = linux.close(fd);
 		while (true) {
-			const n = try sysErr(linux.getdents64(fd, &buf, buf.len));
+			const n = sysErr(linux.getdents64(fd, &buf, buf.len)) catch |e| {
+				unreadable(unread, dir, e);
+				break;
+			};
 			if (n == 0) break;
 			var off: usize = 0;
 			while (off < n) {
@@ -332,7 +397,11 @@ fn walkDir(alloc: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList
 					DT_DIR => try pending.append(alloc, full),
 					DT_REG => try files.append(alloc, full),
 					DT_LNK, DT_UNKNOWN => {
-						const stx = statxAt(try pathZ(alloc, full)) catch continue;
+						const stx = statxAt(try pathZ(alloc, full)) catch |e| {
+							// A symlink to nothing, or in a circle, names no file.
+							if (e != error.NOENT and e != error.LOOP) unreadable(unread, full, e);
+							continue;
+						};
 						if (stx.mode & linux.S.IFMT == linux.S.IFREG)
 							try files.append(alloc, full)
 						else if (etype == DT_UNKNOWN and stx.mode & linux.S.IFMT == linux.S.IFDIR)
@@ -353,6 +422,7 @@ fn collectTargets(
 	recursive: bool,
 	targets: *std.ArrayList([]const u8),
 	sniffed_out: *usize,
+	unread: *usize,
 ) !void {
 	// Deduplicate hard links and repeated paths by (device, inode).
 	var seen = std.AutoHashMap(InoKey, void).init(alloc);
@@ -362,7 +432,7 @@ fn collectTargets(
 		if (stx.mode & linux.S.IFMT == linux.S.IFDIR) {
 			if (!recursive) usageExit("error: {s} is a directory (use -r to recurse)", .{name});
 			var files: std.ArrayList([]const u8) = .empty;
-			try walkDir(alloc, name, &files);
+			try walkDir(alloc, name, &files, unread);
 			std.mem.sort([]const u8, files.items, {}, lessStr); // Stable processing order.
 			for (files.items) |p| {
 				if (std.mem.endsWith(u8, p, BAK_SUFFIX)) {
@@ -371,12 +441,15 @@ fn collectTargets(
 					continue;
 				}
 				var head: [8]u8 = undefined;
-				const fdr = sysOpen(try pathZ(alloc, p), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch {
-					sniffed_out.* += 1;
+				const fdr = sysOpen(try pathZ(alloc, p), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |e| {
+					unreadable(unread, p, e);
 					continue;
 				};
-				const hn = sysErr(linux.read(fdr, &head, head.len)) catch 0;
-				_ = linux.close(fdr);
+				defer _ = linux.close(fdr);
+				const hn = sysErr(linux.read(fdr, &head, head.len)) catch |e| {
+					unreadable(unread, p, e);
+					continue;
+				};
 				if (format_override != null or sniffHead(head[0..hn])) {
 					try addTarget(alloc, &seen, targets, p);
 				} else {
@@ -425,7 +498,7 @@ fn report(ctx: *BatchCtx, path: []const u8, r: Result) void {
 		},
 		.err => {
 			_ = ctx.n_err.fetchAdd(1, .monotonic);
-			fdPrint(1, "{s}: ERROR  {s}\n", .{ path, r.msg });
+			fdPrint(1, ERROR_LINE, .{ path, r.msg });
 		},
 		.nogain => {
 			_ = ctx.n_nogain.fetchAdd(1, .monotonic);
@@ -455,8 +528,10 @@ fn batchWorker(ctx: *BatchCtx) void {
 	}
 }
 
-fn runBatch(alloc: std.mem.Allocator, targets: []const []const u8, jobs: usize, verbose: bool, sniffed_out: usize) u8 {
-	var ctx: BatchCtx = .{ .targets = targets, .verbose = verbose };
+/// `sniffed_out` and `unread`: files the directory walk already skipped and
+/// paths it already reported, for the summary.
+fn runBatch(alloc: std.mem.Allocator, targets: []const []const u8, jobs: usize, verbose: bool, sniffed_out: usize, unread: usize) u8 {
+	var ctx: BatchCtx = .{ .targets = targets, .verbose = verbose, .n_err = .init(unread) };
 	const nthreads = @min(@max(jobs, 1), targets.len);
 	helpers.lend(@max(jobs, 1) - nthreads);
 	if (nthreads <= 1) {
@@ -486,36 +561,60 @@ fn runBatch(alloc: std.mem.Allocator, targets: []const []const u8, jobs: usize, 
 
 fn runPair(alloc: std.mem.Allocator, in_path: []const u8, out_path: []const u8, overwrite: bool) u8 {
 	const oz = pathZ(alloc, out_path) catch usageExit("error: out of memory", .{});
+	const iz = pathZ(alloc, in_path) catch usageExit("error: out of memory", .{});
 	var stream = false;
+	var existing: ?linux.Statx = null;
 	if (statxAt(oz)) |ost| {
 		const kind = ost.mode & linux.S.IFMT;
 		stream = kind == linux.S.IFCHR or kind == linux.S.IFIFO;
 		if (kind == linux.S.IFDIR) usageExit("error: output path is a directory", .{});
-		if (!stream and !overwrite) usageExit("error: output path exists (pass -y to overwrite)", .{});
+		if (!stream) {
+			// Pair mode writes without a backup, so its input cannot be its output.
+			if (statxAt(iz)) |source| {
+				if (sameFile(source, ost))
+					usageExit("error: {s} is the input file itself; to rewrite it in place: unflate {s}", .{ out_path, in_path });
+			} else |_| {} // Reading it reports the error.
+			if (!overwrite) usageExit("error: output path exists (pass -y to overwrite)", .{});
+			existing = ost;
+		}
 	} else |_| {}
-	const iz = pathZ(alloc, in_path) catch usageExit("error: out of memory", .{});
-	const ist = statxAt(iz) catch |e| usageExit("error: {s}: {s}", .{ in_path, @errorName(e) });
-	const data = readWholeFile(alloc, iz) catch |e| usageExit("error: cannot read {s}: {s}", .{ in_path, @errorName(e) });
+	const input = readWholeFile(alloc, iz) catch |e| usageExit("error: cannot read {s}: {s}", .{ in_path, @errorName(e) });
+	const data = input.data;
+	const ist = input.stx;
 	const kind = selectFormat(data) orelse usageExit("error: {s}: not PNG/gzip/zip", .{in_path});
 	const out = optimizeBytes(alloc, kind, data, in_path) catch |e|
-		usageExit("error: {s}: {s}", .{ in_path, optimizeError(e) });
+		usageExit("error: {s}: {s}", .{ in_path, errorText(e) });
 	if (!options.allow_growth and out.len >= data.len and !stream) {
 		fdPrint(1, "{s}: already optimal ({d} B, {s}) — no output written\n", .{ in_path, data.len, @tagName(kind) });
 		return 0;
 	}
 	{
-		const fd = sysOpen(oz, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o666) catch |e|
+		// A path that was free is taken exclusively: whatever appeared there
+		// during the search is not ours to overwrite. It stays private until
+		// it has the input's mode.
+		const create = !stream and existing == null;
+		const fd = sysOpen(oz, .{ .ACCMODE = .WRONLY, .CREAT = create, .EXCL = create, .CLOEXEC = true }, 0o600) catch |e|
 			usageExit("error: cannot write {s}: {s}", .{ out_path, @errorName(e) });
 		defer _ = linux.close(fd);
-		writeAllFd(fd, out) catch |e| usageExit("error: writing {s}: {s}", .{ out_path, @errorName(e) });
-		// Copy source permissions to regular-file output.
-		if (!stream) _ = linux.fchmod(fd, ist.mode & 0o7777);
+		if (existing) |ost| {
+			const now = statxFd(fd) catch |e| usageExit("error: cannot write {s}: {s}", .{ out_path, @errorName(e) });
+			expectUnchanged(ost, now) catch |e| usageExit("error: {s}: {s}", .{ out_path, errorText(e) });
+			truncate(fd) catch |e| usageExit("error: cannot write {s}: {s}", .{ out_path, @errorName(e) });
+		}
+		writeAllFd(fd, out) catch |e| {
+			if (create) _ = linux.unlinkat(AT_FDCWD, oz, 0);
+			usageExit("error: writing {s}: {s}", .{ out_path, @errorName(e) });
+		};
+		if (!stream) {
+			_ = sysErr(linux.fchmod(fd, ist.mode & 0o7777)) catch |e|
+				usageExit("error: {s} is complete, but setting its mode failed: {s}", .{ out_path, @errorName(e) });
+			const times = [2]linux.timespec{
+				.{ .sec = ist.atime.sec, .nsec = ist.atime.nsec },
+				.{ .sec = ist.mtime.sec, .nsec = ist.mtime.nsec },
+			};
+			_ = linux.futimens(fd, &times);
+		}
 	}
-	const times = [2]linux.timespec{
-		.{ .sec = ist.atime.sec, .nsec = ist.atime.nsec },
-		.{ .sec = ist.mtime.sec, .nsec = ist.mtime.nsec },
-	};
-	if (!stream) _ = linux.utimensat(AT_FDCWD, oz, &times, 0);
 	fdPrint(1, "{s}: {d} B -> {d} B (saved {d} B, {s}) -> {s}\n", .{ in_path, data.len, out.len, @as(i64, @intCast(data.len)) - @as(i64, @intCast(out.len)), @tagName(kind), out_path });
 	return 0;
 }
@@ -530,15 +629,11 @@ fn printExploreStats(source: []const u8, s: deflopt.ExploreStats) void {
 // ── filter mode ─────────────────────────────────────────────────────────────
 
 fn runFilter(alloc: std.mem.Allocator) u8 {
-	const data = readAllFd(alloc, 0) catch |e| {
-		if (e != error.OutOfMemory)
-			fdPrint(2, "error: reading stdin: {s}\n", .{@errorName(e)});
-		return 1;
-	};
+	const data = readAllFd(alloc, 0) catch |e| usageExit("error: reading stdin: {s}", .{@errorName(e)});
 	const kind = selectFormat(data) orelse usageExit("error: stdin is not PNG/gzip/zip", .{});
 	const out = optimizeBytes(alloc, kind, data, "<stdin>") catch |e|
-		usageExit("error: {s}", .{optimizeError(e)});
-	writeAllFd(1, out) catch return 1;
+		usageExit("error: {s}", .{errorText(e)});
+	writeAllFd(1, out) catch |e| usageExit("error: writing stdout: {s}", .{@errorName(e)});
 	return 0;
 }
 
@@ -627,6 +722,10 @@ fn option(args: *Args, long: []const u8, short: []const u8) ?[]const u8 {
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
+	// A reader that goes away must not end the process while a file is half
+	// rewritten: writes to it fail with EPIPE instead.
+	std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = linux.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+
 	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 	defer arena.deinit();
 	const alloc = arena.allocator();
@@ -770,11 +869,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 	var targets: std.ArrayList([]const u8) = .empty;
 	var sniffed_out: usize = 0;
-	try collectTargets(alloc, files.items, recursive, &targets, &sniffed_out);
-	if (targets.items.len == 0) {
-		fdPrint(1, "0 file(s) | 0 optimized (saved 0 B) | 0 already optimal | {d} skipped | 0 error(s)\n", .{sniffed_out});
-		return;
-	}
+	var unread: usize = 0;
+	try collectTargets(alloc, files.items, recursive, &targets, &sniffed_out, &unread);
 	startGovernor(memory_limit, threads);
-	finish(runBatch(alloc, targets.items, jobs, verbose, sniffed_out));
+	finish(runBatch(alloc, targets.items, jobs, verbose, sniffed_out, unread));
 }

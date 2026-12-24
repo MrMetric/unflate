@@ -18,7 +18,9 @@ const MAX_SYMS = common.MAX_SYMS;
 //   zlib        what zlib 1.3.2 inflates: complete CL code; lit/len and
 //                distance complete, or one 1-bit code, or (distance) none
 //   decodable   any prefix codes with Kraft sum <= 1
-// Stored and fixed blocks constrain nothing.
+// Stored and fixed blocks constrain nothing. The class speaks of the codes
+// only: a header may declare 31 or 32 distance codes, which the parser accepts
+// and measurement with it, while zlib and the optimizer's content check refuse.
 pub const Legality = enum(i32) { complete = 0, zlib = 1, decodable = 2 };
 
 /// Stream statistics; failed streams never contribute partial results.

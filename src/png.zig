@@ -73,19 +73,21 @@ test "PNG stream adoption rejects growth unless requested" {
 }
 
 /// Optimize supported auxiliary streams. Invalid payloads stay opaque;
-/// verification failures remain optimizer bugs. Only adopted bytes outlive scratch.
-fn optimizeChunkData(a: std.mem.Allocator, scratch: *std.heap.ArenaAllocator, typ: []const u8, data: []const u8, options: Options) []const u8 {
+/// verification failures remain optimizer bugs, and running out of memory is
+/// the file's error, not a property of the payload. Only adopted bytes outlive scratch.
+fn optimizeChunkData(a: std.mem.Allocator, scratch: *std.heap.ArenaAllocator, typ: []const u8, data: []const u8, options: Options) error{OutOfMemory}![]const u8 {
 	const offset = pngCompressedOffset(typ, data) orelse return data;
 	const zlib_data = data[offset..];
 	if (zlib_data.len == 0) return data;
 	defer _ = scratch.reset(SCRATCH_RESET);
 	const opt = zlib.optimize(scratch.allocator(), zlib_data, options.stream) catch |err| switch (err) {
 		error.VerificationFailed => @panic("BUG: auxiliary DEFLATE verification failed"),
-		else => return data,
+		error.OutOfMemory => return error.OutOfMemory,
+		error.Malformed => return data,
 	};
 	const selected = selectStream(zlib_data, opt, options.allow_growth);
 	if (selected.ptr == zlib_data.ptr or selected.len > MAX_CHUNK_DATA - offset) return data;
-	return std.mem.concat(a, u8, &.{ data[0..offset], selected }) catch return data;
+	return try std.mem.concat(a, u8, &.{ data[0..offset], selected });
 }
 
 test "unknown PNG auxiliary compression methods remain opaque" {
@@ -98,7 +100,7 @@ test "unknown PNG auxiliary compression methods remain opaque" {
 	for ([_][]const u8{ "zTXt", "iCCP" }) |typ| {
 		for ([_]u8{ 1, 255 }) |method| {
 			payload[2] = method;
-			try std.testing.expectEqualSlices(u8, &payload, optimizeChunkData(arena.allocator(), &scratch, typ, &payload, .{}));
+			try std.testing.expectEqualSlices(u8, &payload, try optimizeChunkData(arena.allocator(), &scratch, typ, &payload, .{}));
 		}
 	}
 }
@@ -127,14 +129,15 @@ fn writePostIdatChunks(a: std.mem.Allocator, out: *std.ArrayList(u8), scratch: *
 			}
 			const opt = zlib.optimize(ss, zlib_data.items, options.stream) catch |err| switch (err) {
 				error.VerificationFailed => @panic("BUG: frame DEFLATE verification failed"),
-				else => zlib_data.items,
+				error.OutOfMemory => return error.OutOfMemory,
+				error.Malformed => zlib_data.items,
 			};
 			const selected = selectStream(zlib_data.items, opt, options.allow_growth);
 			const emitted = try writePngData(a, out, selected, first_seq, chunk_limit);
 			seq_delta += @as(i64, @intCast(i - start)) - @as(i64, @intCast(emitted));
 			_ = scratch.reset(SCRATCH_RESET);
 		} else {
-			try writePngChunk(a, out, c.typ, optimizeChunkData(a, scratch, c.typ, c.data, options));
+			try writePngChunk(a, out, c.typ, try optimizeChunkData(a, scratch, c.typ, c.data, options));
 			i += 1;
 		}
 	}
@@ -322,7 +325,7 @@ fn optimizeWithChunkLimit(a: std.mem.Allocator, in: []const u8, options: Options
 	// Assemble.
 	var buf: std.ArrayList(u8) = .empty;
 	try buf.appendSlice(a, &PNG_SIG);
-	for (pre.items) |c| try writePngChunk(a, &buf, c.typ, optimizeChunkData(a, &scratch, c.typ, c.data, options));
+	for (pre.items) |c| try writePngChunk(a, &buf, c.typ, try optimizeChunkData(a, &scratch, c.typ, c.data, options));
 	_ = try writePngData(a, &buf, new_idat, null, chunk_limit);
 	try writePostIdatChunks(a, &buf, &scratch, post.items, options, chunk_limit);
 	// File-level byte no-regress guard.
@@ -330,10 +333,10 @@ fn optimizeWithChunkLimit(a: std.mem.Allocator, in: []const u8, options: Options
 	return buf.items;
 }
 
-test "PNG: truncated zlib streams are refused or kept before std.compress.flate reads them" {
-	// Fuzz-minimized: std.compress.flate (Zig 0.16) fails an assertion on the
-	// first stream and overflows on the second, both truncated mid-token. As
-	// IDAT they must be refused; as zTXt kept verbatim.
+test "PNG: truncated zlib streams are refused or kept" {
+	// Two streams truncated mid-token, minimized by fuzzing. Our own parser
+	// has to find the truncation: an inflater that trusts its input can read
+	// past the end. As IDAT they must be refused; as zTXt kept verbatim.
 	const truncated = [_][]const u8{
 		&.{
 			0x78, 0xda, 0xbd, 0xd3, 0xc5, 0x42, 0x10, 0x48, 0x00, 0x00, 0xd0, 0x01,

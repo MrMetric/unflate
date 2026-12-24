@@ -16,7 +16,6 @@ pub const DIST_EXTRA = [_]u4{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7,
 // HCLEN permutation order
 pub const HCLEN_ORDER = [_]u5{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
-pub const ERR: i64 = -1;
 pub const MAX_SYMS = 288; // literal/length alphabet upper bound
 pub const EOB = 256;
 pub const FIRST_LENGTH_SYMBOL = 257;
@@ -242,7 +241,6 @@ pub const HuffDec = struct {
 	first_code: [16]u32 = @splat(0),
 	first_sym: [16]u32 = @splat(0), // offset into syms[]
 	syms: [MAX_SYMS]u16 = undefined,
-	n_syms: u32 = 0,
 	// Packed (code length, symbol+1), indexed by the next HUFF_FAST_BITS raw
 	// LSB-first stream bits. Zero means the prefix needs the canonical walk.
 	fast: [HUFF_FAST_SIZE]u16 = @splat(0),
@@ -288,7 +286,6 @@ pub const HuffDec = struct {
 			offset[len] = acc;
 			acc += h.count[len];
 		}
-		h.n_syms = acc;
 		for (lengths, 0..) |l, sym| {
 			if (l > 0) {
 				h.syms[offset[l]] = @intCast(sym);
@@ -333,8 +330,8 @@ pub const HuffDec = struct {
 	}
 
 	/// Decode one symbol. Short codes use a raw-bit prefix table; unresolved
-	/// prefixes retain the canonical one-bit walk so invalid/truncated inputs
-	/// fail after exactly the same number of consumed bits as before.
+	/// prefixes take the canonical one-bit walk. Either way a symbol, and an
+	/// invalid or truncated input, consumes exactly the bits the walk does.
 	pub fn decode(self: *const HuffDec, r: *BitReader) ?u16 {
 		const fast_entry = self.fast[r.peek(HUFF_FAST_BITS)];
 		if (fast_entry != 0) {
@@ -515,11 +512,6 @@ pub fn HuffEnc(comptime n: usize) type {
 				}
 			}
 			return self;
-		}
-
-		/// Bit length of symbol's code (0 if absent).
-		pub fn bitLen(self: *const Self, sym: usize) u8 {
-			return self.len[sym];
 		}
 	};
 }

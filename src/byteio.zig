@@ -23,7 +23,3 @@ pub fn wrint_le(comptime T: type, d: []u8, p: usize, v: T) void
 {
 	wrint(T, d, p, v, .little);
 }
-pub fn wrint_be(comptime T: type, d: []u8, p: usize, v: T) void
-{
-	wrint(T, d, p, v, .big);
-}
