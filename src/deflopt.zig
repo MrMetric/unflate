@@ -6539,9 +6539,9 @@ pub const MemoryPressure = struct {
 	/// sees may be about memory a finished search has since released.
 	exempt: usize = 0,
 	/// Called before each reading so the caller can refresh `high` without a
-	/// thread of its own. A thread would cost every run this program's
-	/// thread-local memo tables (2.8 MB), measured as 4 MB of peak RSS on a
-	/// 21-byte input. Must be cheap and safe to call from several threads.
+	/// thread of its own. A thread would cost every run a copy of this
+	/// program's thread-local memo tables (0.95 MB, resident from the thread's
+	/// start). Must be cheap and safe to call from several threads.
 	refresh: ?*const fn (*MemoryPressure) void = null,
 	/// Every block search reserves the bytes it is expected to hold at its
 	/// peak (`expectedBytes`) before it starts and releases them when it ends.
@@ -6660,9 +6660,11 @@ pub const Options = struct {
 	/// Unused when `memo` or `feedback_session` is supplied, since neither
 	/// may be shared between threads.
 	helpers: ?*pool.Pool = null,
-	/// Diagnostic: repeat each offset-free first-pass block search at the
-	/// other seven offsets and panic unless every result is identical.
-	/// Multiplies the work by up to eight; outputs are unchanged.
+	/// Diagnostic: repeat each offset-free search of the stream driver's
+	/// block loop at the other seven offsets and panic unless every result is
+	/// identical. Searches of cut pieces and joined runs are not repeated.
+	/// Multiplies the work by up to eight and keeps the stream on one thread;
+	/// outputs are unchanged.
 	check_offset_free: bool = false,
 
 	pub fn splits(options: Options) bool {
