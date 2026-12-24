@@ -4303,7 +4303,7 @@ const HuffmanRun = struct {
 			self.joined = true;
 			block = (try optimizeBlock(options, scratch.allocator(), cfg, states, block, self.prior[0..self.prior_len], @intCast(w.totalBits() & 7))).block;
 		}
-		const emitted = try emitBlock(w, block, self.prior[0..self.prior_len]);
+		const emitted = try emitBlock(options, w, cfg, states, block, self.prior[0..self.prior_len]);
 		self.joined = self.joined or emitted.split;
 		if (self.is_last) try deflasm.finishDeflate(w, block);
 		return true;
@@ -4409,10 +4409,707 @@ const StoredRun = struct {
 	}
 };
 
+/// Bits of one token under a Huffman block's own codes, as `blockCost` counts
+/// them. The fixed code prices by the same rule as a dynamic one.
+const TokenPrices = struct {
+	ll: [288]u8 = @splat(0),
+	dist: [32]u8 = @splat(0),
+	spelled: bool,
+
+	fn init(h: Huff) !TokenPrices {
+		var self: TokenPrices = .{ .spelled = h.encoding != null };
+		if (h.is_fixed) {
+			@memcpy(&self.ll, &fixed_ll_bits);
+			@memset(&self.dist, 5);
+		} else {
+			if (h.ll_lengths.len > self.ll.len or h.dist_lengths.len > self.dist.len) return error.Malformed;
+			@memcpy(self.ll[0..h.ll_lengths.len], h.ll_lengths);
+			@memcpy(self.dist[0..h.dist_lengths.len], h.dist_lengths);
+		}
+		return self;
+	}
+
+	fn bits(self: *const TokenPrices, token: Token) i64 {
+		switch (token) {
+			.lit => |b| return self.ll[b],
+			.match => |m| {
+				var symbol: usize = lenCodeTable[m.length].code;
+				var extra: i64 = lenCodeTable[m.length].extra;
+				if (symbol == 285 and (self.ll[285] == 0 or (self.spelled and m.original_alt258 and self.ll[284] > 0))) {
+					symbol = 284;
+					extra = 5;
+				}
+				const d = distCodeTable[m.distance];
+				return @as(i64, self.ll[symbol]) + extra + self.dist[d.code] + d.extra;
+			},
+		}
+	}
+};
+
+/// Prices `proposeCuts` reads, in sixteenths of a bit.
+const CUT_UNIT = 16;
+/// What a proposal charges for a symbol being in a code at all, spread over
+/// its occurrences: its length has to be declared in the header, and one
+/// symbol among absent ones also breaks a run there. Without it the few
+/// noise bytes at the edge of a compressible piece look cheap enough to
+/// stay, at nine or ten bits each, when each costs its declaration as well.
+/// Sixteen bits with a sixteen-bit `CUT_TO_HUFFMAN` saved the most on eleven
+/// jars and wheels (8.05 MB; 19.2 KB against 15.2 KB at 8 and 64 bits; 0, 24
+/// and 32 bits here, and 32, 64 and 128 there, were each worse).
+const CUT_DECLARE = 16 * CUT_UNIT;
+
+/// How often each literal/length and distance symbol occurs in some tokens.
+const SymbolCounts = struct {
+	ll: [288]u32 = @splat(0),
+	dist: [32]u32 = @splat(0),
+
+	fn of(tokens: []const Token) SymbolCounts {
+		var self: SymbolCounts = .{};
+		for (tokens) |token| switch (token) {
+			.lit => |b| self.ll[b] += 1,
+			.match => |m| {
+				self.ll[lenCodeTable[m.length].code] += 1;
+				self.dist[distCodeTable[m.distance].code] += 1;
+			},
+		};
+		return self;
+	}
+
+	/// `CUT_DECLARE` for each of the token's symbols, per occurrence.
+	fn declare(self: *const SymbolCounts, token: Token) i64 {
+		return switch (token) {
+			.lit => |b| CUT_DECLARE / self.ll[b],
+			.match => |m| CUT_DECLARE / self.ll[lenCodeTable[m.length].code] + CUT_DECLARE / self.dist[distCodeTable[m.distance].code],
+		};
+	}
+};
+
+/// A block search's result as items with a price each: the tokens of a
+/// Huffman block or the bytes of a stored one. A symbol is priced at its
+/// information content among the block's symbols plus its declaration, not
+/// at its length in the block's code: whole bits hide a skew that a code
+/// fitted to part of the block would use (bytes twice as common as the rest
+/// can sit at the same eight bits), and a stored block has no code.
+const CutView = struct {
+	items: union(enum) { tokens: []const Token, bytes: []const u8 },
+	ll: [288]u32,
+	dist: [32]u32,
+
+	fn init(block: Block) CutView {
+		var counts: SymbolCounts = .{};
+		switch (block.body) {
+			.huff => |h| counts = .of(h.tokens),
+			.stored => |raw| for (raw) |b| {
+				counts.ll[b] += 1;
+			},
+		}
+		var self: CutView = .{ .ll = undefined, .dist = undefined, .items = switch (block.body) {
+			.huff => |h| .{ .tokens = h.tokens },
+			.stored => |raw| .{ .bytes = raw },
+		} };
+		inline for (.{ &self.ll, &self.dist }, .{ &counts.ll, &counts.dist }) |prices, seen| {
+			var total: u64 = 0;
+			for (seen) |n| total += n;
+			for (prices, seen) |*cost, n| {
+				if (n == 0) {
+					cost.* = 0;
+					continue;
+				}
+				const share = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(total));
+				cost.* = @as(u32, @intFromFloat(@round(-@log2(share) * CUT_UNIT))) + CUT_DECLARE / n;
+			}
+		}
+		return self;
+	}
+
+	fn count(self: *const CutView) usize {
+		return switch (self.items) {
+			.tokens => |list| list.len,
+			.bytes => |raw| raw.len,
+		};
+	}
+
+	fn price(self: *const CutView, index: usize) i64 {
+		switch (self.items) {
+			.bytes => |raw| return self.ll[raw[index]],
+			.tokens => |list| switch (list[index]) {
+				.lit => |b| return self.ll[b],
+				.match => |m| {
+					const length = lenCodeTable[m.length];
+					const distance = distCodeTable[m.distance];
+					return @as(i64, self.ll[length.code]) + self.dist[distance.code] + (@as(i64, length.extra) + distance.extra) * CUT_UNIT;
+				},
+			},
+		}
+	}
+
+	fn size(self: *const CutView, index: usize) usize {
+		return switch (self.items) {
+			.tokens => |list| list[index].decodedLength(),
+			.bytes => 1,
+		};
+	}
+};
+
+/// The same block as tokens with one price each, which `emitBlock` rewrites
+/// between proposals as pieces get codes of their own.
+const CutTable = struct {
+	tokens: []const Token,
+	prices: []u32,
+
+	fn count(self: *const CutTable) usize { return self.tokens.len; }
+	fn price(self: *const CutTable, index: usize) i64 { return self.prices[index]; }
+	fn size(self: *const CutTable, index: usize) usize { return self.tokens[index].decodedLength(); }
+};
+
+/// Items `first..end`, decoding to bytes `from..to` of the block.
+const Piece = struct { stored: bool, first: usize, end: usize, from: usize, to: usize };
+
+/// What a proposal charges, in `CUT_UNIT`s. A stored byte is charged an
+/// eighth of a bit under its eight: the prices are those of a code fitted to
+/// the whole block, and once the bytes it fits worst are stored, a code
+/// fitted to the rest is cheaper than these prices say (no discount, and a
+/// quarter bit, both saved less on the same eleven archives). Entering a
+/// stored stretch costs its framing (3 header bits, about 4 of padding, 32
+/// of LEN/NLEN, and the end-of-block before it); entering a Huffman stretch
+/// costs the part of a header that does not grow with its symbols, whose
+/// declarations `CUT_DECLARE` charges: the code that will be written there
+/// does not exist yet.
+const CUT_STORED_BYTE = 8 * CUT_UNIT - 2;
+const CUT_TO_STORED = 42 * CUT_UNIT;
+const CUT_TO_HUFFMAN = 16 * CUT_UNIT;
+/// Proposals per block: each is priced with codes fitted to the pieces of
+/// the one before, which moves the boundaries (bytes a piece's own code
+/// prices dearly join the stored stretch beside it for nothing).
+const CUT_ROUNDS = 4;
+
+/// Where the two-state pass over a block's items ends: the cheapest way to
+/// the last item in a Huffman stretch and in a stored one, at the proposal
+/// charges.
+const CutPaths = struct {
+	/// Each path's cost, whether it switches state anywhere, and the price
+	/// of the items it leaves in Huffman stretches.
+	huffman: i64,
+	stored: i64,
+	huffman_cut: bool,
+	stored_cut: bool,
+	huffman_kept: i64,
+	stored_kept: i64,
+	/// The block as one Huffman stretch, and as one stored stretch.
+	all_huffman: i64,
+	all_stored: i64,
+
+	/// With `entered` (one byte an item) each item records how each path
+	/// reached it, for `proposeCuts` to walk back.
+	fn find(view: anytype, entered: ?[]u8) CutPaths {
+		var p: CutPaths = .{ .huffman = CUT_TO_HUFFMAN, .stored = CUT_TO_STORED, .huffman_cut = false, .stored_cut = false,
+			.huffman_kept = 0, .stored_kept = 0, .all_huffman = CUT_TO_HUFFMAN, .all_stored = CUT_TO_STORED };
+		for (0..view.count()) |i| {
+			// Bit 0: the Huffman path through this item left a stored stretch
+			// just before it; bit 1: the stored path left a Huffman stretch.
+			// A tie stays in its state.
+			var flags: u8 = 0;
+			if (i != 0 and p.stored + CUT_TO_HUFFMAN < p.huffman) flags |= 1;
+			if (i != 0 and p.huffman + CUT_TO_STORED < p.stored) flags |= 2;
+			const price = view.price(i);
+			const bytes = CUT_STORED_BYTE * @as(i64, @intCast(view.size(i)));
+			const before = p;
+			if (flags & 1 != 0) {
+				p.huffman = before.stored + CUT_TO_HUFFMAN;
+				p.huffman_kept = before.stored_kept;
+				p.huffman_cut = true;
+			}
+			if (flags & 2 != 0) {
+				p.stored = before.huffman + CUT_TO_STORED;
+				p.stored_kept = before.huffman_kept;
+				p.stored_cut = true;
+			}
+			p.huffman += price;
+			p.huffman_kept += price;
+			p.stored += bytes;
+			p.all_huffman += price;
+			p.all_stored += bytes;
+			if (entered) |e| e[i] = flags;
+		}
+		return p;
+	}
+
+	fn endsStored(p: CutPaths) bool { return p.stored < p.huffman; }
+
+	/// Whether the cheapest path has a cut that could be worth taking: by
+	/// these prices it saves, against the block as the kind it is, a bit in
+	/// `worth` of what it leaves to be searched again, with `CUT_GUESS` times
+	/// the benefit of the doubt. Prices are guesses and this test costs no
+	/// code construction; the exact one follows in `emitBlock`.
+	fn promising(p: CutPaths, is_stored: bool, worth: u32) bool {
+		if (!(if (p.endsStored()) p.stored_cut else p.huffman_cut)) return false;
+		const saved = (if (is_stored) p.all_stored else p.all_huffman) - @min(p.huffman, p.stored);
+		const kept = if (p.endsStored()) p.stored_kept else p.huffman_kept;
+		return saved > 0 and (worth == 0 or saved * CUT_GUESS * worth >= kept);
+	}
+};
+
+/// How far `CutPaths.promising` lets the proposal prices understate a cut.
+const CUT_GUESS = 4;
+
+/// The cheapest way through the items as alternating Huffman and stored
+/// stretches at the proposal charges, as pieces; null when the block stays
+/// whole. A proposal is a guess about codes that are not built yet;
+/// `emitBlock` prices it exactly.
+fn proposeCuts(a: std.mem.Allocator, view: anytype, entered: []u8) !?[]const Piece {
+	const n = view.count();
+	if (n < 2) return null;
+	var in_stored = CutPaths.find(view, entered).endsStored();
+	var pieces: std.ArrayList(Piece) = .empty;
+	var end = n;
+	var i = n;
+	while (i > 0) {
+		i -= 1;
+		const switched = entered[i] & (if (in_stored) @as(u8, 2) else 1) != 0;
+		if (switched or i == 0) {
+			try pieces.append(a, .{ .stored = in_stored, .first = i, .end = end, .from = 0, .to = 0 });
+			end = i;
+			if (switched) in_stored = !in_stored;
+		}
+	}
+	if (pieces.items.len < 2) return null;
+	std.mem.reverse(Piece, pieces.items);
+	var at: usize = 0;
+	for (pieces.items) |*piece| {
+		piece.from = at;
+		for (piece.first..piece.end) |item| at += view.size(item);
+		piece.to = at;
+	}
+	return pieces.items;
+}
+
+/// The last `WINDOW_SIZE` bytes of `prior` followed by `raw`.
+fn windowAfter(a: std.mem.Allocator, prior: []const u8, raw: []const u8) ![]const u8 {
+	const size = common.WINDOW_SIZE;
+	if (raw.len >= size) return raw[raw.len - size ..];
+	const keep = @min(prior.len, size - raw.len);
+	const window = try a.alloc(u8, keep + raw.len);
+	@memcpy(window[0..keep], prior[prior.len - keep ..]);
+	@memcpy(window[keep..], raw);
+	return window;
+}
+
+const Emitted = struct { split: bool, last_header: usize };
+
+/// A running guess at what some tokens cost as one block of its cheapest
+/// kind, for `proposeSplits`: a dynamic block at the entropy of its symbols
+/// plus a header that grows with the number of distinct ones, a fixed
+/// block, or stored. Tokens can only be added.
+const BlockEstimate = struct {
+	ll: [288]u32 = @splat(0),
+	dist: [32]u32 = @splat(0),
+	/// Sum of `count * log2(count)` over each alphabet, and its total count.
+	ll_sum: f64 = 0,
+	dist_sum: f64 = 0,
+	ll_total: u32 = 0,
+	dist_total: u32 = 0,
+	distinct: u32 = 0,
+	extra: u64 = 0,
+	fixed: u64 = 0,
+	bytes: usize = 0,
+
+	fn count(total: *u32, sum: *f64, distinct: *u32, slot: *u32) void {
+		const before: f64 = @floatFromInt(slot.*);
+		if (slot.* == 0) distinct.* += 1 else sum.* -= before * @log2(before);
+		slot.* += 1;
+		total.* += 1;
+		sum.* += (before + 1) * @log2(before + 1);
+	}
+
+	fn add(self: *BlockEstimate, token: Token) void {
+		switch (token) {
+			.lit => |b| {
+				count(&self.ll_total, &self.ll_sum, &self.distinct, &self.ll[b]);
+				self.fixed += fixed_ll_bits[b];
+				self.bytes += 1;
+			},
+			.match => |m| {
+				const length = lenCodeTable[m.length];
+				const distance = distCodeTable[m.distance];
+				count(&self.ll_total, &self.ll_sum, &self.distinct, &self.ll[length.code]);
+				count(&self.dist_total, &self.dist_sum, &self.distinct, &self.dist[distance.code]);
+				self.extra += @as(u64, length.extra) + distance.extra;
+				self.fixed += @as(u64, fixed_ll_bits[length.code]) + length.extra + 5 + distance.extra;
+				self.bytes += m.length;
+			},
+		}
+	}
+
+	fn bits(self: *const BlockEstimate) f64 {
+		// The end-of-block symbol occurs once among `ll_total + 1`.
+		const n: f64 = @floatFromInt(self.ll_total + 1);
+		const d: f64 = @floatFromInt(self.dist_total);
+		const entropy = n * @log2(n) - self.ll_sum + (if (self.dist_total == 0) 0 else d * @log2(d) - self.dist_sum);
+		const dynamic = entropy + @as(f64, @floatFromInt(self.extra)) + SPLIT_HEADER + SPLIT_DECLARE * @as(f64, @floatFromInt(self.distinct + 1));
+		const fixed: f64 = @floatFromInt(self.fixed + 10);
+		const stored: f64 = @floatFromInt(storedRegionCost(self.bytes, 4));
+		return @min(dynamic, fixed, stored);
+	}
+};
+
+/// `BlockEstimate`'s guess at a dynamic header: a part that every header
+/// has, and a part for each symbol the codes declare.
+const SPLIT_HEADER = 60;
+const SPLIT_DECLARE = 5;
+/// The fewest tokens a proposed piece holds.
+const SPLIT_MIN = 4;
+/// The most pieces one proposal cuts a block into; pieces can be cut again
+/// when the follow-up pass looks at them.
+const SPLIT_PIECES = 64;
+
+/// Propose cutting a block's tokens into pieces that each get a block of
+/// their own: where the estimated cost of two blocks, one ending and one
+/// starting at a token, is least, cut there when that is below the estimate
+/// for one block, and do the same to both sides. Every position is tried in
+/// two passes over the tokens. Estimates only choose where; `CutPlanner`
+/// prices the pieces exactly, joins the ones that do not pay and moves the
+/// boundaries.
+fn proposeSplits(a: std.mem.Allocator, tokens: []const Token, starts: []const usize) !?[]Piece {
+	if (tokens.len < 2 * SPLIT_MIN) return null;
+	const left = try a.alloc(f64, tokens.len + 1);
+	var cuts: std.ArrayList(usize) = .empty;
+	const Range = struct { lo: usize, hi: usize };
+	var open: std.ArrayList(Range) = .empty;
+	try open.append(a, .{ .lo = 0, .hi = tokens.len });
+	while (open.pop()) |range| {
+		if (range.hi - range.lo < 2 * SPLIT_MIN or cuts.items.len + 1 >= SPLIT_PIECES) continue;
+		var estimate: BlockEstimate = .{};
+		for (tokens[range.lo..range.hi], 1..) |token, held| {
+			estimate.add(token);
+			left[held] = estimate.bits();
+		}
+		const whole = left[range.hi - range.lo];
+		estimate = .{};
+		var best = whole;
+		var at: ?usize = null;
+		var k = range.hi;
+		while (k > range.lo + SPLIT_MIN) {
+			k -= 1;
+			estimate.add(tokens[k]);
+			if (range.hi - k < SPLIT_MIN) continue;
+			const both = left[k - range.lo] + estimate.bits();
+			if (both < best) {
+				best = both;
+				at = k;
+			}
+		}
+		const cut = at orelse continue;
+		try cuts.append(a, cut);
+		try open.append(a, .{ .lo = cut, .hi = range.hi });
+		try open.append(a, .{ .lo = range.lo, .hi = cut });
+	}
+	if (cuts.items.len == 0) return null;
+	std.mem.sort(usize, cuts.items, {}, std.sort.asc(usize));
+	const pieces = try a.alloc(Piece, cuts.items.len + 1);
+	var first: usize = 0;
+	for (pieces, 0..) |*piece, index| {
+		const end = if (index < cuts.items.len) cuts.items[index] else tokens.len;
+		piece.* = .{ .stored = false, .first = first, .end = end, .from = starts[first], .to = starts[end] };
+		first = end;
+	}
+	return pieces;
+}
+
+/// Exact prices for ways of writing one block as several.
+const CutPlanner = struct {
+	a: std.mem.Allocator,
+	options: Options,
+	block: Block,
+	raw: []const u8,
+	tokens: []const Token,
+	/// Byte offset of each token in the block, and the block's length last.
+	starts: []const usize,
+	/// The block's bit offset in the output: stored pieces pad from it.
+	offset: u3,
+	/// Whether a piece may be anything (`Options.split`), or only what its
+	/// proposal said: a stored piece stored, a Huffman piece a Huffman block.
+	free: bool,
+	trials: usize = 0,
+
+	const Plan = struct {
+		pieces: []Piece,
+		parts: []Block,
+		/// Bits of each Huffman part; a stored part's depend on what precedes it.
+		bits: []i64,
+		total: i64,
+	};
+
+	/// A piece as a block: its tokens under the cheapest of a code fitted to
+	/// them, the block's own and, for a free piece, the fixed code; or its
+	/// bytes stored (one block here, however long) when the proposal says so
+	/// or, for a free piece, when that is cheaper from a byte boundary. `total`
+	/// charges the padding a stored part really gets.
+	fn part(self: *const CutPlanner, piece: *Piece, last: bool) !Block {
+		const stored: Block = .{ .is_last = last, .body = .{ .stored = self.raw[piece.from..piece.to] } };
+		if (piece.stored and !self.free) return stored;
+		const tokens = self.tokens[piece.first..piece.end];
+		var best = try self.options.encoder().complete(self.a, tokens, last, .{});
+		var cost = try blockCost(0, best);
+		if (self.block.body == .huff) {
+			var kept = self.block;
+			kept.is_last = last;
+			kept.body.huff.tokens = tokens;
+			const bits = try blockCost(0, kept);
+			if (bits < cost) {
+				best = kept;
+				cost = bits;
+			}
+		}
+		if (self.free) {
+			const fixed = fixedHuffBlock(tokens, last);
+			const bits = try blockCost(0, fixed);
+			if (bits < cost) {
+				best = fixed;
+				cost = bits;
+			}
+			piece.stored = storedRegionCost(piece.to - piece.from, 0) < cost;
+			if (piece.stored) return stored;
+		}
+		return best;
+	}
+
+	fn total(self: *const CutPlanner, parts: []const Block, bits: []const i64) i64 {
+		var sum: i64 = 0;
+		for (parts, bits) |piece, cost| sum += switch (piece.body) {
+			.stored => |bytes| storedRegionCost(bytes.len, @intCast((self.offset + sum) & 7)),
+			.huff => cost,
+		};
+		return sum;
+	}
+
+	fn price(self: *const CutPlanner, current: *Plan, index: usize) !void {
+		current.parts[index] = try self.part(&current.pieces[index], self.block.is_last and index == current.pieces.len - 1);
+		current.bits[index] = if (current.pieces[index].stored) 0 else try blockCost(0, current.parts[index]);
+	}
+
+	fn plan(self: *const CutPlanner, pieces: []Piece) !Plan {
+		var made: Plan = .{ .pieces = pieces, .parts = try self.a.alloc(Block, pieces.len), .bits = try self.a.alloc(i64, pieces.len), .total = 0 };
+		for (0..pieces.len) |index| try self.price(&made, index);
+		made.total = self.total(made.parts, made.bits);
+		return made;
+	}
+
+	/// Join neighbours while one block for both is no dearer than the two:
+	/// a proposal cuts where estimates say, and many of its cuts do not pay.
+	fn join(self: *CutPlanner, current: *Plan) !void {
+		var joined = true;
+		while (joined and current.pieces.len > 1) {
+			joined = false;
+			var b: usize = 0;
+			while (b + 1 < current.pieces.len) {
+				if (self.trials == CUT_TRIALS) return;
+				self.trials += 1;
+				const count = current.pieces.len;
+				const old = .{ current.pieces[b], current.pieces[b + 1], current.parts[b], current.parts[b + 1], current.bits[b], current.bits[b + 1] };
+				// Try it in place: `b` becomes both, the rest moves down one.
+				current.pieces[b].end = old[1].end;
+				current.pieces[b].to = old[1].to;
+				current.pieces[b].stored = old[0].stored and old[1].stored;
+				std.mem.copyForwards(Piece, current.pieces[b + 1 .. count - 1], current.pieces[b + 2 .. count]);
+				std.mem.copyForwards(Block, current.parts[b + 1 .. count - 1], current.parts[b + 2 .. count]);
+				std.mem.copyForwards(i64, current.bits[b + 1 .. count - 1], current.bits[b + 2 .. count]);
+				var shorter: Plan = .{ .pieces = current.pieces[0 .. count - 1], .parts = current.parts[0 .. count - 1], .bits = current.bits[0 .. count - 1], .total = 0 };
+				// `price` flags the joined part final when it is now the last;
+				// a later last part moved down with its flag.
+				try self.price(&shorter, b);
+				shorter.total = self.total(shorter.parts, shorter.bits);
+				if (shorter.total <= current.total) {
+					current.* = shorter;
+					joined = true;
+					continue;
+				}
+				std.mem.copyBackwards(Piece, current.pieces[b + 2 .. count], current.pieces[b + 1 .. count - 1]);
+				std.mem.copyBackwards(Block, current.parts[b + 2 .. count], current.parts[b + 1 .. count - 1]);
+				std.mem.copyBackwards(i64, current.bits[b + 2 .. count], current.bits[b + 1 .. count - 1]);
+				current.pieces[b] = old[0];
+				current.pieces[b + 1] = old[1];
+				current.parts[b] = old[2];
+				current.parts[b + 1] = old[3];
+				current.bits[b] = old[4];
+				current.bits[b + 1] = old[5];
+				b += 1;
+			}
+		}
+	}
+
+	/// Move boundaries while the exact total falls: each by 64, 16, 4 and 1
+	/// tokens either way, the pieces beside it priced again each time. A
+	/// proposal places a boundary by prices that only estimate what a symbol
+	/// costs a code; this settles where the pieces really meet.
+	fn refine(self: *CutPlanner, current: *Plan) !void {
+		var moved = true;
+		while (moved) {
+			moved = false;
+			for (0..current.pieces.len - 1) |b| for ([_]usize{ 64, 16, 4, 1 }) |step| for ([_]bool{ true, false }) |forward| {
+				const left = current.pieces[b];
+				const right = current.pieces[b + 1];
+				// Both pieces keep at least one token.
+				if (if (forward) right.end - left.end <= step else left.end - left.first <= step) continue;
+				if (self.trials == CUT_TRIALS) return;
+				self.trials += 1;
+				const at = if (forward) left.end + step else left.end - step;
+				const old = .{ left, right, current.parts[b], current.parts[b + 1], current.bits[b], current.bits[b + 1] };
+				current.pieces[b].end = at;
+				current.pieces[b].to = self.starts[at];
+				current.pieces[b + 1].first = at;
+				current.pieces[b + 1].from = self.starts[at];
+				try self.price(current, b);
+				try self.price(current, b + 1);
+				const sum = self.total(current.parts, current.bits);
+				if (sum < current.total) {
+					current.total = sum;
+					moved = true;
+				} else {
+					current.pieces[b] = old[0];
+					current.pieces[b + 1] = old[1];
+					current.parts[b] = old[2];
+					current.parts[b + 1] = old[3];
+					current.bits[b] = old[4];
+					current.bits[b + 1] = old[5];
+				}
+			};
+		}
+	}
+
+	/// A proposal's exact plan, settled. Null when it came down to one piece.
+	fn settle(self: *CutPlanner, pieces: []Piece) !?Plan {
+		var made = try self.plan(pieces);
+		if (self.free) try self.join(&made);
+		if (made.pieces.len > 1) try self.refine(&made);
+		if (self.free) try self.join(&made);
+		return if (made.pieces.len > 1) made else null;
+	}
+};
+
+/// Exact evaluations `CutPlanner` may spend joining and moving one proposal.
+const CUT_TRIALS = 96;
+/// The most bits later proposals and settling are expected to add to what a
+/// stored-cut plan saves at its first pricing. A plan further than this from
+/// being taken is dropped there: on image data most are, and going on costs
+/// up to `CUT_ROUNDS` and `CUT_TRIALS` code constructions over the block.
+const CUT_HOPE = 512;
+/// A cut sends its Huffman pieces back to the block search, which costs
+/// about what searching them the first time did. It is taken only when it
+/// saves at least one bit in this many of the bits it sends back; 0 takes
+/// any strict gain.
+const CUT_WORTH = 128;
+
+/// Write a block search's result, cut into several blocks where that is
+/// smaller. The search answers for one block: a compressible head in front
+/// of noise comes back as one Huffman block whose code serves neither, or
+/// as one stored block. `proposeCuts` guesses Huffman and stored pieces
+/// (with `Options.split`, `proposeSplits` also guesses pieces of any kind);
+/// `CutPlanner` prices a guess exactly at this offset, with a code for each
+/// Huffman piece, and settles it. Only a total below the whole block's by
+/// enough (`Options.cut_worth`) is written, each Huffman piece searched as a
+/// block of its own first. Reports a split, so the caller's follow-up pass
+/// looks at every block again.
+fn emitBlock(options: Options, w: *common.BitWriter, sub: *std.heap.ArenaAllocator, states: *[2]std.heap.ArenaAllocator, block: Block, prior: []const u8) !Emitted {
+	const start = w.out.items.len * 8 + w.cnt;
+	const offset: u3 = @intCast(start & 7);
+	var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	const view: CutView = .init(block);
+	// Nearly every block: no promising cut on the cheapest path, nothing allocated.
+	const cuts = view.count() >= 2 and CutPaths.find(&view, null).promising(block.body == .stored, options.cut_worth);
+	const splits = options.split and block.body == .huff and block.body.huff.tokens.len >= 2 * SPLIT_MIN;
+	if (!cuts and !splits) return emitWhole(w, block, prior);
+
+	const raw = switch (block.body) {
+		.stored => |bytes| bytes,
+		.huff => (try ir.Program.decode(a, block, prior)).raw(),
+	};
+	var table: CutTable = .{ .prices = try a.alloc(u32, view.count()), .tokens = switch (block.body) {
+		.stored => try litTokens(a, raw),
+		.huff => |h| h.tokens,
+	} };
+	const starts = try a.alloc(usize, table.tokens.len + 1);
+	starts[0] = 0;
+	for (table.tokens, starts[1..], starts[0..table.tokens.len]) |token, *next, before| next.* = before + token.decodedLength();
+	var planner: CutPlanner = .{ .a = a, .options = options, .block = block, .raw = raw, .tokens = table.tokens, .starts = starts, .offset = offset, .free = options.split };
+	// What a plan has to beat: the result as it is, or all of it stored
+	// where one stored block could not hold it.
+	var cost = try blockCost(offset, block);
+	if (block.body == .huff and raw.len > StoredRun.LIMIT) cost = @min(cost, storedRegionCost(raw.len, offset));
+	var best: ?CutPlanner.Plan = null;
+	if (cuts) {
+		for (table.prices, 0..) |*price, i| price.* = @intCast(view.price(i));
+		const entered = try a.alloc(u8, table.tokens.len);
+		for (0..CUT_ROUNDS) |_| {
+			const pieces = (try proposeCuts(a, &table, entered)) orelse break;
+			const plan = try planner.plan(try a.dupe(Piece, pieces));
+			if (best) |known| {
+				if (plan.total >= known.total) break;
+			}
+			best = plan;
+			// Go on only with a plan that could still be taken.
+			var searched: i64 = 0;
+			for (plan.parts, plan.bits) |part, bits| {
+				if (part.body == .huff) searched += bits;
+			}
+			const saved = cost - plan.total + CUT_HOPE;
+			if (saved <= 0 or (options.cut_worth != 0 and saved * options.cut_worth < searched)) {
+				best = null;
+				break;
+			}
+			for (plan.pieces, plan.parts) |piece, part| {
+				if (part.body != .huff) continue;
+				const tokens = table.tokens[piece.first..piece.end];
+				const prices = try TokenPrices.init(part.body.huff);
+				const counts: SymbolCounts = .of(tokens);
+				for (tokens, table.prices[piece.first..piece.end]) |token, *price| price.* = @intCast(prices.bits(token) * CUT_UNIT + counts.declare(token));
+			}
+		}
+		if (best) |*plan| best = try planner.settle(plan.pieces);
+	}
+	if (splits) {
+		if (try proposeSplits(a, table.tokens, starts)) |pieces| {
+			planner.trials = 0;
+			if (try planner.settle(pieces)) |plan| {
+				if (best == null or plan.total < best.?.total) best = plan;
+			}
+		}
+	}
+	const plan = best orelse return emitWhole(w, block, prior);
+	if (plan.total >= cost) return emitWhole(w, block, prior);
+	var searched: i64 = 0;
+	for (plan.parts, plan.bits) |part, bits| {
+		if (part.body == .huff) searched += bits;
+	}
+	if (options.cut_worth != 0 and (cost - plan.total) * options.cut_worth < searched) return emitWhole(w, block, prior);
+
+	var last_header = start;
+	for (plan.pieces, plan.parts) |piece, part| {
+		if (part.body == .stored) {
+			var pos = piece.from;
+			while (pos < piece.to) {
+				const end = @min(piece.to, pos + StoredRun.LIMIT);
+				last_header = w.out.items.len * 8 + w.cnt;
+				try deflasm.assembleBlock(w, .{ .is_last = part.is_last and end == piece.to, .body = .{ .stored = raw[pos..end] } });
+				pos = end;
+			}
+			continue;
+		}
+		const history = try windowAfter(a, prior, raw[0..piece.from]);
+		const found = try optimizeBlock(options, a, sub, states, part, history, @intCast((w.out.items.len * 8 + w.cnt) & 7));
+		last_header = (try emitWhole(w, found.block, history)).last_header;
+	}
+	// A search returns no more bits than it was given, and a shorter block
+	// moves the next stored block's padding by less than it saved.
+	std.debug.assert(w.out.items.len * 8 + w.cnt - start <= plan.total);
+	return .{ .split = true, .last_header = last_header };
+}
+
 /// Lower a cheaper large raw region into legal stored chunks. Search remains
 /// over physical blocks: the caller revisits these new boundaries before
 /// returning, so a second invocation cannot discover their first optimization.
-fn emitBlock(w: *common.BitWriter, block: Block, prior: []const u8) !struct { split: bool, last_header: usize } {
+fn emitWhole(w: *common.BitWriter, block: Block, prior: []const u8) !Emitted {
 	var last_header = w.out.items.len * 8 + w.cnt;
 	if (block.body == .huff) {
 		const size = try block.decodedLength();
@@ -4582,7 +5279,11 @@ fn sameBlock(x: Block, y: Block) bool {
 
 /// A Huffman block that was a per-block fixed point at one offset stays one at
 /// another unless stored becomes cheaper there: the offset enters the search
-/// only through the stored comparison.
+/// only through the stored comparison. A join or a cut moves every later
+/// block of its stream, so searching each moved block again would cost a
+/// second search of most of the stream for one change near its start; it
+/// changed no output on 213 whole files (default, `--fast`, each with and
+/// without `--split`).
 fn storedWinsAtOffset(block: Block, offset: u3) !bool {
 	if (block.body != .huff) return true;
 	const size = try block.decodedLength();
@@ -5004,12 +5705,13 @@ fn fusedPasses(options: Options, a: std.mem.Allocator, out: *std.ArrayList(u8), 
 	var joined = try optimizeDeflatePass(options, a, out, in, consumed_bytes, true, fresh);
 	var previous: std.ArrayList(u8) = .empty;
 	defer previous.deinit(std.heap.page_allocator);
-	// Joining can change later offsets; raw lowering and a rewritten stored run
-	// create new boundaries. Revisit affected blocks at the emitted offsets
-	// (stored blocks are searched on every pass). Joins remove more than
-	// seven bits (alignment cannot absorb the gain); splits strictly improve
-	// their region and preserve raw bytes. Equal-cost block choices retain the
-	// input. Unchanged Huffman blocks at unchanged offsets need only decoding.
+	// Joining can change later offsets; raw lowering, cuts and a rewritten
+	// stored run create new boundaries. Revisit the new blocks, and the moved
+	// ones where stored would now win (stored blocks are searched on every
+	// pass). Joins remove more than seven bits (alignment cannot absorb the
+	// gain); splits strictly improve their region and preserve raw bytes.
+	// Equal-cost block choices retain the input. Other Huffman blocks need
+	// only decoding.
 	while (joined) {
 		previous.clearRetainingCapacity();
 		try previous.appendSlice(std.heap.page_allocator, out.items[start..]);
@@ -5088,9 +5790,10 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		}
 		const pending_bits: usize = if (run.blocks == 0) 0 else @intCast(run.header_bits + run.payload_bits);
 		const offset: u3 = @intCast((w.totalBits() + pending_bits) & 7);
-		// Huffman outputs are already closed under this search unless their
-		// starting offset changed. Stored blocks may be newly lowered chunks.
-		const search_it = if (fresh) |f| (index >= f.len or f[index] or b.body == .stored or try storedWinsAtOffset(b, offset)) else (first_pass or b.body == .stored or offset != source_offset);
+		// Huffman outputs are already closed under this search wherever they
+		// start, unless stored wins at a new offset (`storedWinsAtOffset`).
+		// Stored blocks may be newly lowered chunks.
+		const search_it = if (fresh) |f| (index >= f.len or f[index] or b.body == .stored or try storedWinsAtOffset(b, offset)) else (first_pass or b.body == .stored or (offset != source_offset and try storedWinsAtOffset(b, offset)));
 		var res: OptResult = if (search_it) found: {
 			if (ahead) |searches| {
 				if (searches.take(index, window[0..wlen], offset, options.stats)) |result| break :found result;
@@ -5111,10 +5814,15 @@ fn optimizeDeflatePass(options: Options, a: std.mem.Allocator, out: *std.ArrayLi
 		if (res.block.body == .huff and (!b.is_last or run.blocks != 0)) {
 			try run.append(res.block, window[0..wlen]);
 		} else {
-			const emitted = try emitBlock(&w, res.block, window[0..wlen]);
+			const emitted = try emitBlock(options, &w, &cfg_scratch, &states, res.block, window[0..wlen]);
 			last_header = emitted.last_header;
 			run.joined = run.joined or emitted.split;
-			if (res.block.body == .stored) stored_run.add(&w, emitted.last_header, res.block.body.stored.len);
+			if (res.block.body == .stored) {
+				// A stored result written in pieces is not one block of a run.
+				if (emitted.split) {
+					if (stored_run.close(&w)) |_| rechunked = true;
+				} else stored_run.add(&w, emitted.last_header, res.block.body.stored.len);
+			}
 		}
 		// Before the next iteration's reset frees res.raw.
 		foldWindow(&window, &wlen, res.raw);
@@ -5862,6 +6570,12 @@ pub const Options = struct {
 	/// a strictly cheaper result (`searchBlock`). Up to three times the work.
 	multi_start: bool = false,
 	boundary_search: bool = false,
+	/// Also propose cutting each result into blocks of any kind at the
+	/// positions `proposeSplits` estimates (`emitBlock`).
+	split: bool = false,
+	/// `emitBlock` takes a cut that saves at least one bit in this many of
+	/// the bits it sends back to the block search; 0 takes any strict gain.
+	cut_worth: u32 = CUT_WORTH,
 	boundary_slack: u32 = (boundary.Options{}).slack,
 	/// Minimum codewords in rebuilt distance trees: 0, 1 or 2.
 	/// Inherited trees remain eligible; the floor affects search costs too.
@@ -6307,6 +7021,162 @@ test "a rewritten stored run is searched in the same call" {
 		try std.testing.expect(output.len < raw.len - 1024);
 		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
 		try std.testing.expectEqualSlices(u8, try optimizeDeflateBytes(options, a, try storedRunStream(a, raw, &.{StoredRun.LIMIT}, 0, 0)), output);
+	}
+}
+
+test "bytes cheaper stored are cut out of a Huffman block" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0xc07);
+	const random = prng.random();
+	const p: Polisher = .{};
+	// Sixteen byte values: about four bits each under their own code.
+	const text = try a.alloc(u8, 3000);
+	for (text) |*b| b.* = random.uintLessThan(u8, 16);
+	const noise = try a.alloc(u8, 100_000);
+	random.bytes(noise);
+	// Pieces in order. One dynamic block of literals is the input; the same
+	// pieces as separate blocks, noise stored, is the encoding the cut
+	// should reach. `again` repeats the text piece before it, so the piece
+	// after a stored one is matches into bytes on the far side of it.
+	const Part = struct { kind: enum { text, noise, again }, size: usize };
+	const cases = [_][]const Part{
+		&.{ .{ .kind = .text, .size = 400 }, .{ .kind = .noise, .size = 13_000 } },
+		&.{ .{ .kind = .noise, .size = 13_000 }, .{ .kind = .text, .size = 400 } },
+		&.{ .{ .kind = .text, .size = 1500 }, .{ .kind = .noise, .size = 5_000 }, .{ .kind = .text, .size = 1500 } },
+		&.{ .{ .kind = .text, .size = 3000 }, .{ .kind = .noise, .size = 90_000 } }, // tail above one stored block
+		&.{ .{ .kind = .noise, .size = 2_000 }, .{ .kind = .text, .size = 500 }, .{ .kind = .noise, .size = 2_000 } },
+		&.{ .{ .kind = .text, .size = 1500 }, .{ .kind = .noise, .size = 5_000 }, .{ .kind = .again, .size = 1500 } },
+	};
+	for (cases) |pieces| for ([_]bool{ true, false }) |discover| {
+		const options: Options = .{ .reparse = discover };
+		var raw: std.ArrayList(u8) = .empty;
+		var parts: std.ArrayList(Block) = .empty;
+		var text_at: usize = 0;
+		var noise_at: usize = 0;
+		for (pieces, 0..) |piece, i| {
+			const last = i == pieces.len - 1;
+			if (piece.kind == .noise) {
+				const bytes = noise[noise_at..][0..piece.size];
+				noise_at += piece.size;
+				try raw.appendSlice(a, bytes);
+				var pos: usize = 0;
+				while (pos < bytes.len) : (pos += StoredRun.LIMIT) {
+					const end = @min(bytes.len, pos + StoredRun.LIMIT);
+					try parts.append(a, .{ .is_last = last and end == bytes.len, .body = .{ .stored = bytes[pos..end] } });
+				}
+			} else {
+				if (piece.kind == .again) text_at -= piece.size;
+				const bytes = text[text_at..][0..piece.size];
+				text_at += piece.size;
+				try raw.appendSlice(a, bytes);
+				try parts.append(a, try p.encoder().complete(a, try litTokens(a, bytes), last, .{}));
+			}
+		}
+		const whole = try blockBytes(a, try p.encoder().complete(a, try litTokens(a, raw.items), true, .{}));
+		var separate: std.ArrayList(u8) = .empty;
+		try deflasm.assembleDeflate(a, &separate, parts.items);
+		const want = try optimizeDeflateBytes(options, a, separate.items);
+		const output = try optimizeDeflateBytes(options, a, whole);
+		errdefer std.debug.print("pieces {} first {s} reparse {}: whole {} separate {} output {}\n", .{ pieces.len, @tagName(pieces[0].kind), discover, whole.len, want.len, output.len });
+		try std.testing.expect(inflateEql(whole, output));
+		// The cut is placed by token prices under the whole block's code and
+		// may sit a few bytes from the piece boundary.
+		try std.testing.expect(output.len <= want.len + 4);
+		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
+	};
+}
+
+/// `count` bytes drawn evenly from `values` consecutive byte values from `base`.
+fn drawBytes(a: std.mem.Allocator, random: std.Random, count: usize, base: u8, values: u8) ![]u8 {
+	const bytes = try a.alloc(u8, count);
+	for (bytes) |*b| b.* = base + random.uintLessThan(u8, values);
+	return bytes;
+}
+
+test "split proposals cut where the symbols change and nowhere in even data" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0x5917);
+	const random = prng.random();
+	const Case = struct { sizes: []const usize };
+	for ([_]Case{ .{ .sizes = &.{ 2000, 3000 } }, .{ .sizes = &.{ 500, 4000, 700 } }, .{ .sizes = &.{6000} } }) |case| {
+		var raw: std.ArrayList(u8) = .empty;
+		for (case.sizes, 0..) |size, i| try raw.appendSlice(a, try drawBytes(a, random, size, @intCast(60 * i), 24));
+		const tokens = try litTokens(a, raw.items);
+		const starts = try a.alloc(usize, tokens.len + 1);
+		for (starts, 0..) |*s, i| s.* = i;
+		const pieces = try proposeSplits(a, tokens, starts);
+		if (case.sizes.len == 1) {
+			// Even data cut in four anyway: the exact prices must join it
+			// back into one block, the final flag on it.
+			var planner: CutPlanner = .{ .a = a, .options = .{ .split = true }, .block = try (Polisher{}).encoder().complete(a, tokens, true, .{}),
+				.raw = raw.items, .tokens = tokens, .starts = starts, .offset = 0, .free = true };
+			const quarters = try a.alloc(Piece, 4);
+			for (quarters, 0..) |*piece, i| piece.* = .{ .stored = false, .first = i * 1500, .end = (i + 1) * 1500, .from = i * 1500, .to = (i + 1) * 1500 };
+			try std.testing.expect(try planner.settle(quarters) == null);
+			var made = try planner.plan(quarters);
+			try planner.join(&made);
+			try std.testing.expectEqual(1, made.pieces.len);
+			try std.testing.expectEqual(6000, made.pieces[0].end);
+			try std.testing.expect(made.parts[0].is_last);
+			try std.testing.expectEqual(try blockCost(0, made.parts[0]), made.total);
+			continue;
+		}
+		// Each change of alphabet has a proposed boundary within a few tokens.
+		var at: usize = 0;
+		for (case.sizes[0 .. case.sizes.len - 1]) |size| {
+			at += size;
+			var nearest: usize = std.math.maxInt(usize);
+			for (pieces.?[1..]) |piece| nearest = @min(nearest, if (piece.first > at) piece.first - at else at - piece.first);
+			try std.testing.expect(nearest <= 8);
+		}
+	}
+}
+
+test "Options.split writes pieces with codes of their own" {
+	var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+	defer arena.deinit();
+	const a = arena.allocator();
+	var prng = std.Random.DefaultPrng.init(0x5918);
+	const random = prng.random();
+	const p: Polisher = .{};
+	// Three stretches over disjoint alphabets of 24 byte values, and a last
+	// one of noise: one code for all of it wastes about a bit and a half on
+	// every byte of the first three.
+	const sizes = [_]usize{ 3000, 2000, 4000, 3000 };
+	var raw: std.ArrayList(u8) = .empty;
+	var parts: std.ArrayList(Block) = .empty;
+	for (sizes, 0..) |size, i| {
+		const bytes = if (i == 3) noise: {
+			const bytes = try a.alloc(u8, size);
+			random.bytes(bytes);
+			break :noise bytes;
+		} else try drawBytes(a, random, size, @intCast(60 * i), 24);
+		try raw.appendSlice(a, bytes);
+		try parts.append(a, try p.encoder().complete(a, try litTokens(a, bytes), i == 3, .{}));
+	}
+	const whole = try blockBytes(a, try p.encoder().complete(a, try litTokens(a, raw.items), true, .{}));
+	var separate: std.ArrayList(u8) = .empty;
+	try deflasm.assembleDeflate(a, &separate, parts.items);
+	for ([_]bool{ true, false }) |discover| {
+		const options: Options = .{ .reparse = discover, .split = true, .cut_worth = 0 };
+		const want = try optimizeDeflateBytes(options, a, separate.items);
+		const output = try optimizeDeflateBytes(options, a, whole);
+		errdefer std.debug.print("reparse {}: whole {} separate {} output {}\n", .{ discover, whole.len, want.len, output.len });
+		try std.testing.expect(inflateEql(whole, output));
+		try std.testing.expect(output.len <= want.len + 4);
+		try std.testing.expectEqualSlices(u8, output, try optimizeDeflateBytes(options, a, output));
+		// Without the option only the noise is cut off: the three texts stay
+		// one block, which is larger.
+		var plain = options;
+		plain.split = false;
+		const unsplit = try optimizeDeflateBytes(plain, a, whole);
+		try std.testing.expect(inflateEql(whole, unsplit));
+		try std.testing.expect(unsplit.len > output.len + 500);
+		try std.testing.expectEqual(2, (try deflasm.parseDeflate(a, unsplit)).len);
 	}
 }
 

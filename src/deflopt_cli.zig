@@ -571,6 +571,11 @@ const HELP =
 	\\  --multi-start / --no-multi-start  also search each block from all literals
 	\\                    and from its best fixed-code parse, keep the smallest
 	\\                    (up to 3x the time; default: off, on with --slow/--god)
+	\\  --split / --no-split  also cut each block where its symbols change and give
+	\\                    the pieces codes of their own, searching each again
+	\\                    (smaller on most inputs made by zlib; default: off)
+	\\  --cut-worth N     take a cut only when it saves one bit in N of the bits
+	\\                    it sends back to the search (default: 128; 0: any gain)
 	\\  --god             boundary search, multi-start and reparse/feedback continuations
 	\\                    until exhaustion or until memory runs short: its memory
 	\\                    grows with the work done
@@ -672,6 +677,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 			options.stream.boundary_search = true;
 		} else if (args.flag("--no-boundary-search")) {
 			options.stream.boundary_search = false;
+		} else if (args.flag("--split")) {
+			options.stream.split = true;
+		} else if (args.flag("--no-split")) {
+			options.stream.split = false;
+		} else if (option(&args, "--cut-worth", "")) |value| {
+			options.stream.cut_worth = std.fmt.parseInt(u32, value, 10) catch
+				usageExit("error: --cut-worth expects a non-negative integer, got {s}", .{value});
 		} else if (args.flag("--multi-start")) {
 			options.stream.multi_start = true;
 		} else if (args.flag("--no-multi-start")) {

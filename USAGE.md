@@ -120,6 +120,21 @@ large file and uses more memory the longer it runs (150 MB here).
 The pieces of `--slow` can be switched on separately: `--boundary-search`,
 `--multi-start`, and `--search-budget N` (64 in `--slow`).
 
+`--split` is a switch of its own, not part of `--slow`, and works with any of
+the rows above. A one-pass compressor such as zlib ends a block when its
+buffer is full, not where the data changes. `--split` looks for those places
+and gives each piece its own Huffman code:
+
+| One 33 KB Java class file as it sits in a jar (18,216 B) | Size | Time |
+| --- | ---: | ---: |
+| (default) | 18,123 B | 0.11 s |
+| `--split` | 16,037 B | 0.57 s |
+| `--fast --split` | 16,080 B | 0.11 s |
+
+After a compressor that chooses its own block boundaries there is less for it
+to find: the same file from `zopfli --i50` (16,051 B) ends at 16,033 B with or
+without it.
+
 unflate is meant as the last step. After a strong compressor there is less
 left, but usually something:
 
