@@ -41,9 +41,10 @@ Running the same command again changes nothing:
 
 Add `-v` to list the files that were already optimal or skipped.
 
-### PNGs written by builds before 2026-12-24
+### PNGs written by older builds
 
-Those builds could write a PNG that programs reading PNG through libpng
+A build made from sources older than 2026-12-24, whenever it was built, could
+write a PNG that programs reading PNG through libpng
 (ImageMagick among them) refuse with `invalid distance too far back`, while
 other programs show it normally. It happened to images whose first encoder
 declared a small compression window (optipng does for some images, and
