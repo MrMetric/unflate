@@ -365,7 +365,7 @@ pub fn assembleZipMembers(alloc: std.mem.Allocator, arc: ZipArchive) ![]u8 {
 }
 
 /// Whether incompressible entries are stored when the caller does not say.
-pub const STORE_BY_DEFAULT = false;
+pub const STORE_BY_DEFAULT = true;
 
 pub const Options = struct {
 	stream: deflate.Options = .{},
@@ -687,8 +687,8 @@ fn testArchive(a: std.mem.Allocator) ![]u8 {
 	return testZip(a, "", list.items);
 }
 
-/// `optimize` as one loop on the calling thread, sharing the caller's
-/// accumulator: the oracle for the divided form.
+/// `optimize` with `store` as one loop on the calling thread, sharing the
+/// caller's accumulator: the oracle for the divided form.
 fn testOptimizeInOrder(a: std.mem.Allocator, in: []const u8, options: deflate.Options) ![]const u8 {
 	const arc = try parseZipMembers(a, in);
 	var changed = false;
@@ -700,7 +700,14 @@ fn testOptimizeInOrder(a: std.mem.Allocator, in: []const u8, options: deflate.Op
 			else => continue,
 		};
 		if (result.checksum != e.crc32 or result.decoded_size != e.uncomp_size) continue;
-		if (out.items.len < e.data.len) {
+		if (e.uncomp_size < @min(out.items.len, e.data.len)) {
+			var source = std.Io.Reader.fixed(e.data);
+			var window: [std.compress.flate.max_window_len]u8 = undefined;
+			var inflater = std.compress.flate.Decompress.init(&source, .raw, &window);
+			e.new_data = try inflater.reader.readAlloc(a, e.uncomp_size);
+			e.stored = true;
+			changed = true;
+		} else if (out.items.len < e.data.len) {
 			e.new_data = out.items;
 			changed = true;
 		}
@@ -728,26 +735,30 @@ test "ZIP entries on lent threads give the calling thread's bytes and counters" 
 		try std.testing.expect(in_order.reads[0] != 0 and in_order.peak_search_bytes != 0);
 		var alone: deflate.ExploreStats = .{};
 		test_entries_elsewhere.store(0, .monotonic);
-		try std.testing.expectEqualSlices(u8, expected, try optimize(a, archive, .{ .stream = .{ .reparse = reparse, .stats = &alone } }));
+		try std.testing.expectEqualSlices(u8, expected, try optimize(a, archive, .{ .stream = .{ .reparse = reparse, .stats = &alone }, .store = true }));
 		try std.testing.expectEqual(@as(usize, 0), test_entries_elsewhere.load(.monotonic));
 		try expectEqualStats(in_order, alone);
 		const result = try parseZipMembers(a, expected);
 		var improved: usize = 0;
+		var stored: usize = 0;
 		for (original.entries, result.entries, 0..) |before, after, k| {
 			switch (k) {
 				test_malformed_entry, test_bad_crc_entry, test_encrypted_entry, test_stored_entry =>
 					try std.testing.expectEqualSlices(u8, before.data, after.data),
-				else => improved += @intFromBool(after.data.len < before.data.len),
+				else => {
+					improved += @intFromBool(after.data.len < before.data.len);
+					stored += @intFromBool(after.method != before.method);
+				},
 			}
 		}
-		try std.testing.expect(improved >= 20);
+		try std.testing.expect(improved >= 20 and stored != 0);
 		for ([_]usize{ 1, 4 }) |limit| {
 			var pool: deflate.pool.Pool = .init(limit);
 			defer pool.deinit();
 			// Reparsing costs about ten times as much per run; the threading is the same.
 			for (0..@as(usize, if (reparse) 3 else 10)) |_| {
 				var stats: deflate.ExploreStats = .{};
-				const got = try optimize(a, archive, .{ .stream = .{ .reparse = reparse, .stats = &stats, .helpers = &pool } });
+				const got = try optimize(a, archive, .{ .stream = .{ .reparse = reparse, .stats = &stats, .helpers = &pool }, .store = true });
 				try std.testing.expectEqualSlices(u8, expected, got);
 				try expectEqualStats(in_order, stats);
 			}

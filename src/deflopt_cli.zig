@@ -699,7 +699,7 @@ const HELP =
 	\\  --allow-growth    write results even without byte savings (default: off)
 	\\  --discard-unsafe-chunks  omit unknown unsafe PNG chunks when needed (default: off)
 	\\  --zip-store / --no-zip-store  store a ZIP entry without compression when that
-	\\                    is smaller than its best DEFLATE stream (default: off)
+	\\                    is smaller than its best DEFLATE stream (default: on)
 	\\  --report-format   report automatically detected type on stderr
 	\\  --fast            skip LZ77 reparsing and block splitting; retain tree/token
 	\\                    re-encoding

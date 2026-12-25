@@ -17,9 +17,9 @@ unflate image.png notes.gz library.jar
 
 ```
 notes.gz: 13332 B -> 12898 B (saved 434 B, gzip)
-library.jar: 63721 B -> 62070 B (saved 1651 B, zip)
+library.jar: 63721 B -> 62053 B (saved 1668 B, zip)
 image.png: 1694443 B -> 1494328 B (saved 200115 B, png)
-3 file(s) | 3 optimized (saved 202200 B) | 0 already optimal | 0 skipped | 0 error(s)
+3 file(s) | 3 optimized (saved 202217 B) | 0 already optimal | 0 skipped | 0 error(s)
 ```
 
 Each file is rewritten in place: same inode (hard links see the new content),
@@ -101,7 +101,7 @@ Files are recognized by their content, not their name.
 | --- | --- | --- |
 | PNG, APNG | image data, and compressed text and colour-profile chunks | pixels and metadata; consecutive image-data chunks are merged, and Apple's `iDOT` decoding hint, which a rewrite invalidates, is dropped |
 | gzip | each member's stream | headers (name, time, comment) and trailers, byte for byte |
-| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order and metadata, and any bytes after an entry's stream; entries stored another way are copied as they are. `--zip-store` also changes how an entry is stored, see [Other options](#other-options) |
+| ZIP (also jar, apk, docx, epub, ...) | each deflated entry | entry names, order, dates, attributes and comments, and any bytes after an entry's stream; entries stored another way are copied as they are. An entry's method can change from deflated to stored, see [below](#zip-entries-that-do-not-compress) |
 | raw DEFLATE | the stream | any bytes after it |
 
 Three kinds of file are passed through unchanged because rewriting would
@@ -129,6 +129,27 @@ broken.gz: ERROR  Malformed
 
 The exit status is 0 when every file was optimized, already optimal or
 skipped, and 1 if any file had an error or the command line was wrong.
+
+### ZIP entries that do not compress
+
+A deflated ZIP entry that would be smaller without compression is stored
+instead: its method changes from 8 (deflated) to 0 (stored). That is the case
+for a file that does not compress (5 bytes saved per 64 KiB) and for an empty
+one (2 bytes). What an unzipper extracts is the same, but a listing such as
+`unzip -v` shows the new method, and these header fields change with it:
+
+- flag bits 1 and 2, which describe the compression, are cleared;
+- flag bit 3 is cleared, and the data descriptor it announces (the entry's
+  checksum and sizes, written behind its data) is removed, which saves 12 to 16
+  bytes more. The checksum and sizes are in the entry's local header instead.
+  Several programs that read an archive front to back refuse a stored entry
+  that has a descriptor.
+
+unflate never turns a stored entry back into a deflated one. `--no-zip-store`
+keeps every entry's method, flags and descriptor.
+
+Optimize an APK before running `zipalign` on it, not after: a newly stored
+entry is in general not aligned to 4 bytes, which `zipalign -c` reports.
 
 ## How hard to try
 
@@ -203,13 +224,10 @@ memory available at start; `--memory 0` removes the limit.
   (1.2.2 and later) reads but the ZIP unpacker in Windows Explorer can reject.
 - `--allow-growth` writes the result even when it is not smaller in bytes
   (a stream can shrink by a few bits without the file losing a byte).
-- `--zip-store` stores a ZIP entry without compression when that is smaller
-  than its best compressed form: a file that does not compress (5 bytes saved
-  per 64 KiB) or an empty one (2 bytes), and 12 to 16 bytes more where the
-  archive keeps the entry's sizes behind its data. Names, dates and attributes stay as they are.
-  It is off by default; `--no-zip-store` says so explicitly. Optimize an APK
-  before running `zipalign` on it, not after: a newly stored entry is
-  not aligned to 4 bytes, which `zipalign -c` reports.
+- `--no-zip-store` keeps every deflated ZIP entry deflated. By default an entry
+  that is smaller without compression is stored, see
+  [ZIP entries that do not compress](#zip-entries-that-do-not-compress);
+  `--zip-store` says so explicitly, and the later of the two wins.
 - `--discard-unsafe-chunks` lets a PNG rewrite drop unknown ancillary chunks
   that are marked unsafe to copy. Without it, a file whose image data would
   change is reported as an error and left untouched.
