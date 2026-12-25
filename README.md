@@ -1,24 +1,27 @@
 # unflate
 
-unflate reduces the size of existing PNG, gzip and ZIP files. It optimizes
-DEFLATE codebooks and searches for alternative LZ77 parses while preserving
-decoded content and container metadata. It can improve streams produced by
-other compressors, and never increases the input file's byte size.
-
-GPT-6 Astra wrote that paragraph. It's accurate, though. And, yes, the code was
-written by AIs. I did attempt to make it not a total disaster, though, and you
-won't get these results from a lazy oneshot prompt. Code is cheap. Show me the tests. :^)
+unflate makes DEFLATE streams smaller. It's intended for use on PNG files, ZIP files, and similar formats. It isn't *guaranteed* to improve things, but in my real-world usage, it almost always does. No improvement at all is very rare. It also takes care to never write a larger file, which some tools unfortunately *don't* actually check as you'd want them to (looking at you, defluff!).
 
 My motivation is the widespread use of old tools like [DeflOpt.exe](https://web.archive.org/web/20140209022101/www.walbeehm.com/download/) and [defluff](https://encode.su/threads/1214-defluff-a-deflate-huffman-optimizer), which used to have no real alternatives despite both of them sucking. In the AI era, there are now several better options, and unflate is among them.
 
 Headline results:
  * almost always smaller output than running defluff and DeflOpt.exe repeatedly
  * way slower than either of them
+ * much easier to use than either of them
  * has fewer bugs than they do (methinks that'd make a fun blog post)
- * works great even after using things like [oxipng](https://github.com/oxipng/oxipng), zopfli, [ECT](https://github.com/fhanau/Efficient-Compression-Tool), [Turtledeflate](https://github.com/rwillenbacher/turtledeflate)
- * doesn't strip metadata, keeps file mtimes, even keeps the same inode :)
+ * works great even after using tools like [oxipng](https://github.com/oxipng/oxipng), ZopfliPNG, [ECT](https://github.com/fhanau/Efficient-Compression-Tool), [Turtledeflate](https://github.com/rwillenbacher/turtledeflate), ...
 
-Building it needs Zig 0.17.1, or *maybe* 0.17.0. Older versions definitely won't work.
+unflate is designed to Just Work™ by default without you needing to read any of its command-line flags documentation, while still being fully configurable if you do have a use-case that needs something specific. You can simply run `unflate *.png` and nothing bad will happen. If you want it to compress more, pass `--slow`. If you want it to go faster, pass `--fast` instead. If you're compressionmaxxing, pass `--god` and wait a while (this one can take *days* to complete and is massive overkill in most situations with *very* diminishing returns versus using `--slow`).
+
+unflate makes reasonable attempts to preserve information it doesn't need to change. Unlike some tools, it doesn't surprise you by stripping "useless" metadata (any such options are opt-in only!). It always preserves the file modification time by default, like oxipng's non-default `-p` and DeflOpt.exe's non-default `/d`, and unlike them, *also* keeps the same file inode. Sounds like overkill? Not if you're the kind of person who keeps track of things with the `stat` command and actually reads the file's *birth* time, which is normally considered unimportant by other programs.
+
+For the same reason, it doesn't write valid DEFLATE streams that Windows Explorer or older zlib (<1.2.2) can't decode. These cases are very small gains, but if your use-case doesn't care about those broken decoders, check the `--min-dist-codes` flag's documentation to save another byte or few.
+
+There are some other tricky cases like that, too. *Be careful* if you try to use this on something that's only *technically* a ZIP file (Java's JAR files, Android's APK packages, MS Office's DOCX files, etc.). It'll probably work, but it might not, and something could go wrong in a way you can't easily detect (such as APK alignment, which is an Android performance feature — would you notice the app having slightly reduced performance?). The flag `--no-zip-store` exists for those tricky cases, but can't on its own magically solve all your issues, so you'll *need* to dig into the technical details yourself (or have an AI do it for you).
+
+## How to build
+
+Building unflate needs Zig 0.17.1, or *maybe* 0.17.0. Older versions definitely won't work.
 ```sh
 zig build
 ./zig-out/bin/unflate image.png archive.gz library.jar
@@ -28,7 +31,7 @@ zig build
 
 I have made no attempt to build or run this anywhere but my Arch Linux PC.
 
-Alright, that's the end of the human touch for now. The rest of this was written by GPT-6 Astra.
+The rest of this document was written by OpenAI GPT AIs and Anthropic Claude AIs. Hate clankers and vibeslop and want artisanal human-only software? I *dare* you to outperform unflate. Do it, weenie — make something better than the humanslop unflate replaces.
 
 ## Usage
 
