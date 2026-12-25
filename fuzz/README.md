@@ -16,7 +16,7 @@ optimizer output must satisfy these checks:
   gzip; for PNG the chunk sequence with IDAT runs joined and decoded (as
   libpng decodes them: bytes after the zlib stream are ignored), APNG frames
   (fdAT runs) likewise, and compressed text decoded; for ZIP the entry names,
-  CRCs and contents;
+  CRCs and contents (an entry may change from deflated to stored);
 - a container output must not be larger than its input;
 - every zlib stream of an output (IDAT, APNG frames, zTXt, iCCP, compressed
   iTXt; only PNG has them) must keep its match distances within the window its
